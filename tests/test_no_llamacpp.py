@@ -193,28 +193,27 @@ def test_pyproject_toml_and_dockerfile_dependencies() -> None:
 
 def test_pyproject_toml_python_version_and_vllm_pinning() -> None:
     """
-    Verify pyproject.toml requires Python >=3.12,<3.13 and requires every vLLM dependency
-    across all optional extras to be strictly 'vllm==0.32.0' with no extra markers or specifier variants,
-    and requires a single 'vllm' extra with exactly one such pin ('gpu' and 'all' alias it).
+    Verify pyproject.toml requires Python >=3.11,<3.15, pins vLLM strictly to 'vllm==0.36.0'
+    in the 'vllm' extra (aliased by 'gpu' and included in 'all'), and requires patched
+    transformers>=5.25.0 in portable extras.
     """
     pyproject_path = REPO_ROOT / "pyproject.toml"
     pyproject_data = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
 
     project = pyproject_data.get("project", {})
     req_python = project.get("requires-python", "")
-    assert req_python == ">=3.12,<3.13", f"requires-python in pyproject.toml is '{req_python}', expected '>=3.12,<3.13'"
+    assert req_python == ">=3.11,<3.15", f"requires-python in pyproject.toml is '{req_python}', expected '>=3.11,<3.15'"
 
     opt_deps = project.get("optional-dependencies", {})
-    required_vllm_extras = ["gpu", "vllm", "all"]
-    expected_vllm = "vllm==0.32.0"
+    required_extras = ["gpu", "vllm", "transformers", "mlx", "cpu", "portable", "all"]
+    expected_vllm = "vllm==0.36.0"
 
-    # 1. 'vllm' extra holds exactly one pin; 'gpu' and 'all' are aliases of it
-    for extra in required_vllm_extras:
+    for extra in required_extras:
         assert extra in opt_deps, f"Expected optional dependency extra '{extra}' in pyproject.toml"
     vllm_reqs = [dep for dep in opt_deps["vllm"] if _extract_package_name(dep) == "vllm"]
-    assert vllm_reqs == ["vllm==0.32.0"], f"Extra 'vllm' must pin exactly 'vllm==0.32.0', found {vllm_reqs}"
-    for alias in ("gpu", "all"):
-        assert opt_deps[alias] == ["forgeai[vllm]"], f"Extra '{alias}' must alias 'forgeai[vllm]'"
+    assert vllm_reqs == [expected_vllm], f"Extra 'vllm' must pin exactly '{expected_vllm}', found {vllm_reqs}"
+    assert opt_deps["gpu"] == ["forgeai[vllm]"], "Extra 'gpu' must alias 'forgeai[vllm]'"
+    assert "forgeai[vllm]" in opt_deps["all"], "Extra 'all' must include 'forgeai[vllm]'"
 
     for extra_name, dep_list in opt_deps.items():
         for dep in dep_list:
@@ -225,8 +224,8 @@ def test_pyproject_toml_python_version_and_vllm_pinning() -> None:
                 )
 
 
-def test_backend_factory_and_config_no_auto_or_llama_selection() -> None:
-    """Verify the backend factory/config expose only vLLM while retaining actionable GGUF rejection."""
+def test_backend_factory_and_config_no_llama_selection() -> None:
+    """Verify the backend factory/config expose only safetensors-native adaptive backends while retaining GGUF rejection."""
     config_path = REPO_ROOT / "src" / "forgeai" / "core" / "config.py"
     factory_path = REPO_ROOT / "src" / "forgeai" / "core" / "backends" / "factory.py"
 
@@ -242,13 +241,15 @@ def test_backend_factory_and_config_no_auto_or_llama_selection() -> None:
                 if isinstance(stmt, ast.Assign) and isinstance(stmt.value, ast.Constant):
                     backend_enum_values.append(stmt.value.value)
 
-    assert backend_enum_values == ["vllm"], (
-        f"BackendType Enum in config.py must contain only ['vllm'], found {backend_enum_values}"
+    assert set(backend_enum_values) == {"auto", "vllm", "mlx", "transformers"}, (
+        f"BackendType Enum in config.py must expose adaptive safetensors backends, found {backend_enum_values}"
     )
 
     # Check create_backend in factory.py
     factory_content = factory_path.read_text(encoding="utf-8")
     assert "VLLMBackend" in factory_content, "factory.py must instantiate VLLMBackend"
+    assert "MLXBackend" in factory_content, "factory.py must support MLXBackend"
+    assert "TransformersBackend" in factory_content, "factory.py must support TransformersBackend"
     assert "LlamaCppBackend" not in factory_content, "factory.py must not reference LlamaCppBackend"
 
     # Verify legacy rejection validator or error raising is present

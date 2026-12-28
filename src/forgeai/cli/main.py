@@ -20,6 +20,7 @@ from forgeai.cli.commands.chat import chat
 from forgeai.cli.commands.create import create
 from forgeai.cli.commands.doctor import doctor
 from forgeai.cli.commands.ls import ls
+from forgeai.cli.commands.plan import plan
 from forgeai.cli.commands.ps import ps
 from forgeai.cli.commands.pull import pull
 from forgeai.cli.commands.rm import rm
@@ -32,7 +33,7 @@ console = Console()
 
 app = typer.Typer(
     name=__app_name__,
-    help="ForgeAI — A vLLM-powered CLI and API server for local LLMs.",
+    help="ForgeAI — Hardware-adaptive CLI and API server for local LLMs (vLLM, MLX, Transformers).",
     add_completion=True,
     no_args_is_help=True,
     rich_markup_mode="rich",
@@ -50,6 +51,7 @@ app.command("rm", help="Remove a registered model tag")(rm)
 app.command("stop", help="Stop a running model engine")(stop)
 app.command("create", help="Create model tag from ForgeAI YAML manifest")(create)
 app.command("doctor", help="System diagnostics and audit reports")(doctor)
+app.command("plan", help="Preview automatic hardware-adaptive execution plan for a model")(plan)
 app.command("batch", help="High-throughput offline processing")(batch)
 app.command("benchmark", help="Performance profiling")(benchmark)
 

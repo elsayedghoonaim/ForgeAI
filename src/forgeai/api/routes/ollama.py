@@ -16,6 +16,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 
 from forgeai import __version__
 from forgeai.api.schemas.ollama import (
+    AdaptivePlanRequest,
     OllamaChatRequest,
     OllamaDeleteRequest,
     OllamaEmbedRequest,
@@ -596,12 +597,17 @@ async def list_running(request: Request) -> Response:
                 "name": public_tag,
                 "model": public_tag,
                 "size": size,
-                "size_vram": 0,  # vLLM does not report per-model VRAM; clients treat 0 as unknown
+                "size_vram": 0,  # Engines do not uniformly report per-model VRAM; 0 means unknown
                 "digest": digest,
                 "details": {
                     "format": "safetensors",
-                    "family": "vLLM",
-                    "families": ["vLLM"],
+                    "family": st.key.backend,
+                    "families": [st.key.backend],
+                    "backend": st.key.backend,
+                    "device": st.key.device_runtime_id,
+                    "max_model_len": st.key.max_model_len,
+                    "tensor_parallel_size": st.key.tensor_parallel_size,
+                    "cpu_offload_gb": st.key.cpu_offload_gb,
                     "parameter_size": "",
                     "quantization_level": st.key.weight_quantization,
                     "weight_quantization": st.key.weight_quantization,
@@ -662,6 +668,8 @@ async def show_model(request: Request, body: OllamaShowRequest) -> Response:
                 "forgeai.pipeline_parallel_size": manifest.engine_settings.pipeline_parallel_size,
                 "forgeai.weight_quantization": manifest.engine_settings.weight_quantization,
                 "forgeai.kv_cache_dtype": manifest.kv_cache.dtype,
+                "forgeai.backend": getattr(manifest.engine_settings, "backend", "auto"),
+                "forgeai.auto_tune": getattr(manifest.engine_settings, "auto_tune", True),
             },
         }
     )
@@ -803,3 +811,55 @@ async def delete_model(request: Request, body: OllamaDeleteRequest) -> Response:
 async def version() -> Response:
     """Ollama-compatible /api/version endpoint."""
     return JSONResponse(content={"version": f"{__version__}-forgeai"})
+
+
+@router.get("/hardware")
+async def hardware_info(request: Request) -> Response:
+    """Return live detected host hardware profile, tier, and installed backends."""
+    from forgeai.utils.hardware import detect_hardware
+
+    runtime = getattr(request.app.state, "runtime_adapter", None)
+    if runtime is not None and hasattr(runtime, "get_hardware_profile"):
+        hw = await asyncio.to_thread(runtime.get_hardware_profile, refresh=True)
+    else:
+        hw = await asyncio.to_thread(detect_hardware, refresh=True)
+    return JSONResponse(content=hw.to_dict())
+
+
+@router.post("/plan")
+async def plan_model(request: Request, body: AdaptivePlanRequest) -> Response:
+    """Compute an automatic hardware-adaptive execution plan for ``body.model``."""
+    from forgeai.core.config import reject_gguf
+    from forgeai.core.planner import AutoRuntimePlanner
+    from forgeai.utils.hardware import detect_hardware
+
+    try:
+        reject_gguf(body.model)
+    except ValueError as err:
+        return JSONResponse(status_code=400, content={"error": str(err)})
+
+    runtime = getattr(request.app.state, "runtime_adapter", None)
+    if runtime is not None and hasattr(runtime, "get_hardware_profile"):
+        hw = await asyncio.to_thread(runtime.get_hardware_profile)
+    else:
+        hw = await asyncio.to_thread(detect_hardware)
+
+    try:
+        planner = AutoRuntimePlanner(hardware=hw)
+        exec_plan = await asyncio.to_thread(
+            planner.plan,
+            body.model,
+            requested_backend=body.backend,
+            requested_device=body.device,
+            auto_tune=body.auto_tune,
+        )
+    except ValueError as err:
+        return JSONResponse(status_code=400, content={"error": str(err)})
+
+    return JSONResponse(
+        content={
+            "model": body.model,
+            "hardware": hw.to_dict(),
+            "plan": exec_plan.to_dict(),
+        }
+    )

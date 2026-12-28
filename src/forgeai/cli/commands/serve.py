@@ -1,4 +1,4 @@
-"""forgeai serve - start the Ollama-compatible daemon server."""
+"""forgeai serve - start the hardware-adaptive Ollama & OpenAI compatible daemon server."""
 
 from __future__ import annotations
 
@@ -42,17 +42,25 @@ def serve(
     ),
     log_level: str = typer.Option("info", "--log-level", help="Log level"),
     keep_alive: str = typer.Option("5m", "--keep-alive", help="Default engine keep_alive TTL"),
-    max_loaded_models: int = typer.Option(1, "--max-loaded-models", help="Max loaded engines in VRAM"),
+    max_loaded_models: int = typer.Option(1, "--max-loaded-models", help="Max loaded engines in memory"),
     load_concurrency: int = typer.Option(1, "--load-concurrency", help="Model load concurrency limit"),
     request_queue_depth: int = typer.Option(32, "--request-queue-depth", help="Max queued load requests"),
+    backend: str = typer.Option("auto", "--backend", help="Inference backend (auto, vllm, mlx, transformers)"),
+    device: str = typer.Option("auto", "--device", help="Target compute device (auto, cuda, rocm, mps, cpu)"),
+    auto_tune: bool = typer.Option(
+        True,
+        "--auto-tune/--no-auto-tune",
+        help="Automatically adapt backend, memory, parallelism, and OOM fallbacks to host hardware",
+    ),
     gpu_utilization: float | None = typer.Option(None, "--gpu-util", help="Target GPU memory utilization"),
-    tensor_parallel: int = typer.Option(1, "--tp", help="Tensor parallel GPUs"),
-    max_model_len: int | None = typer.Option(None, "--max-model-len", help="Maximum context length"),
-    max_num_seqs: int = typer.Option(4, "--max-num-seqs", help="Max concurrent sequences"),
-    kv_cache_dtype: str = typer.Option("auto", "--kv-cache-dtype", help="KV cache quantization format"),
-    enforce_eager: bool = typer.Option(False, "--enforce-eager", help="Favor eager execution over compile-heavy startup"),
+    tensor_parallel: int | None = typer.Option(None, "--tp", help="Tensor parallel GPUs (default: auto)"),
+    max_model_len: int | None = typer.Option(None, "--max-model-len", help="Maximum context length (default: auto)"),
+    max_num_seqs: int | None = typer.Option(None, "--max-num-seqs", help="Max concurrent sequences (default: auto)"),
+    kv_cache_dtype: str | None = typer.Option(None, "--kv-cache-dtype", help="KV cache quantization format (default: auto)"),
+    cpu_offload_gb: float = typer.Option(0.0, "--cpu-offload-gb", help="GiB of weights to offload to host RAM (vLLM)"),
+    enforce_eager: bool = typer.Option(False, "--enforce-eager", help="Force eager execution over CUDA graphs"),
 ) -> None:
-    """Initialize the ForgeAI API server with health checks and metrics."""
+    """Initialize the ForgeAI API server with automatic hardware adaptation, health checks, and metrics."""
 
     if workers != 1:
         handle_cli_error("workers must be set to 1. The current runtime keeps one in-process engine per API process.")
@@ -77,14 +85,17 @@ def serve(
     if gpu_utilization is not None and not (0.1 <= gpu_utilization <= 1.0):
         handle_cli_error(f"gpu_utilization must be between 0.1 and 1.0, got {gpu_utilization}.")
 
-    if tensor_parallel < 1:
+    if tensor_parallel is not None and tensor_parallel < 1:
         handle_cli_error(f"tensor_parallel must be >= 1, got {tensor_parallel}.")
 
     if max_model_len is not None and max_model_len < 1:
         handle_cli_error(f"max_model_len must be >= 1, got {max_model_len}.")
 
-    if max_num_seqs < 1:
+    if max_num_seqs is not None and max_num_seqs < 1:
         handle_cli_error(f"max_num_seqs must be >= 1, got {max_num_seqs}.")
+
+    if cpu_offload_gb < 0:
+        handle_cli_error(f"cpu_offload_gb must be >= 0, got {cpu_offload_gb}.")
 
     from pydantic import ValidationError
     from rich.console import Console
@@ -92,7 +103,7 @@ def serve(
     from forgeai.api.runtime import SharedRuntimeAdapter
     from forgeai.api.server import create_app
     from forgeai.core.config import DevToolSettings
-    from forgeai.core.engine import EngineManager
+    from forgeai.core.engine import EngineManager, create_live_admission_estimator
     from forgeai.core.telemetry import track_event
     from forgeai.models.loader import CacheManager
     from forgeai.models.registry import ModelRegistry
@@ -100,6 +111,7 @@ def serve(
     from forgeai.security.auth import AuthManager, Role, validate_auth_secret
     from forgeai.security.compliance.audit_logger import AuditLogger
     from forgeai.security.rate_limit import MemoryRateLimiter
+    from forgeai.utils.hardware import detect_hardware
 
     console = Console()
 
@@ -129,15 +141,24 @@ def serve(
             "max_loaded_models": max_loaded_models,
             "load_concurrency": load_concurrency,
             "request_queue_depth": request_queue_depth,
-            "tensor_parallel_size": tensor_parallel,
-            "max_num_seqs": max_num_seqs,
-            "kv_cache_dtype": kv_cache_dtype,
-            "enforce_eager": enforce_eager,
+            "backend": backend,
+            "device": device,
+            "auto_tune": auto_tune,
         }
         if gpu_utilization is not None:
             settings_kwargs["gpu_memory_utilization"] = gpu_utilization
+        if tensor_parallel is not None:
+            settings_kwargs["tensor_parallel_size"] = tensor_parallel
         if max_model_len is not None:
             settings_kwargs["max_model_len"] = max_model_len
+        if max_num_seqs is not None:
+            settings_kwargs["max_num_seqs"] = max_num_seqs
+        if kv_cache_dtype is not None:
+            settings_kwargs["kv_cache_dtype"] = kv_cache_dtype
+        if cpu_offload_gb > 0:
+            settings_kwargs["cpu_offload_gb"] = cpu_offload_gb
+        if enforce_eager:
+            settings_kwargs["enforce_eager"] = True
 
         settings = DevToolSettings(**settings_kwargs)
 
@@ -167,13 +188,28 @@ def serve(
     except (ValueError, TypeError, ValidationError) as err:
         handle_cli_error(err)
 
-    console.print("\n[bold cyan]ForgeAI Server[/bold cyan]")
-    console.print(f"  Address:  http://{host}:{port}")
-    console.print(f"  Auth:     {'enabled' if auth_requested else 'disabled'}")
-    docs_on = settings.docs_enabled if settings.docs_enabled is not None else not auth_requested
-    console.print(f"  Docs:     {f'http://{host}:{port}/docs' if docs_on else 'disabled'}\n")
+    hw = detect_hardware(refresh=True)
+    engines_str = ", ".join(
+        hw.installed_backends.available_inference_backends(
+            is_apple_silicon=hw.apple_silicon.is_apple_silicon
+        )
+    ) or "none installed (install forgeai[gpu] or forgeai[portable])"
 
-    track_event("command.serve", {"host": host, "port": port})
+    console.print("\n[bold cyan]ForgeAI Server[/bold cyan]")
+    console.print(f"  Address:   http://{host}:{port}")
+    console.print(f"  Auth:      {'enabled' if auth_requested else 'disabled'}")
+    docs_on = settings.docs_enabled if settings.docs_enabled is not None else not auth_requested
+    console.print(f"  Docs:      {f'http://{host}:{port}/docs' if docs_on else 'disabled'}")
+    console.print(
+        f"  Hardware:  tier=[bold]{hw.tier.value}[/bold] | accel={hw.accelerator_kind} | "
+        f"free={hw.effective_free_memory_mb / 1024:.1f}/{hw.effective_memory_mb / 1024:.1f} GiB"
+    )
+    console.print(
+        f"  Runtime:   backend={settings.backend.value} | auto_tune={'on' if settings.auto_tune else 'off'} | "
+        f"available=[{engines_str}]\n"
+    )
+
+    track_event("command.serve", {"host": host, "port": port, "tier": hw.tier.value, "backend": settings.backend.value})
 
     if auth_requested and auth_manager:
         console.print(
@@ -191,13 +227,17 @@ def serve(
 
     model_registry = ModelRegistry()
     cache_manager = CacheManager()
-    engine_manager = EngineManager(settings=settings)
+    engine_manager = EngineManager(
+        settings=settings,
+        admission_estimator=create_live_admission_estimator(),
+    )
     runtime_adapter = SharedRuntimeAdapter(
         engine_manager=engine_manager,
         model_registry=model_registry,
         cache_manager=cache_manager,
         settings=settings,
     )
+    runtime_adapter._hardware_profile = hw
 
     import uvicorn
 

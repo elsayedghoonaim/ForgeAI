@@ -203,6 +203,16 @@ class BaseBackend(ABC):
         return self._is_running
 
     @property
+    def backend_name(self) -> str:
+        """Canonical short backend identifier (e.g. 'vllm', 'mlx', 'transformers')."""
+        return self.settings.backend.value if self.settings.backend else "unknown"
+
+    @property
+    def active_device(self) -> str:
+        """Active compute device string (e.g. 'cuda', 'mps', 'cpu')."""
+        return getattr(self.settings, "device", "auto")
+
+    @property
     @abstractmethod
     def supports_streaming(self) -> bool:
         """Return True if this backend natively supports streaming."""

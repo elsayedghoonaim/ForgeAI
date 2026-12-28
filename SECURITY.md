@@ -4,11 +4,12 @@ This document describes how security issues are reported, what the current runti
 
 ## Supported Versions
 
-The current maintained line is the `2.0.x` series.
+The current maintained line is the `2.x` series.
 
 | Version | Supported |
 |---------|-----------|
-| `2.0.x` | Yes |
+| `2.1.x` | Yes |
+| `2.0.x` | Security fixes only (upgrade to `2.1.x`) |
 | `<2.0`  | No  |
 
 ## Reporting a Vulnerability
@@ -28,63 +29,64 @@ If you discover a security issue:
 
 ## Current Security Model
 
-The project provides a security and operational wrapper around the pinned vLLM runtime (`vllm==0.32.0`).
+ForgeAI provides a security and operational wrapper across its safetensors-native adaptive backends (`vllm==0.36.0`, `mlx-lm>=0.32.2`, and `transformers>=5.25.0`).
 
 ### Runtime Baseline
 
-- Exact pinned `vllm==0.32.0` dependency requirement for GPU inference
-- Environment validation before startup
-- Path and runtime safety checks in the security layer
-- Mandatory rejection of GGUF model files at admission
-- Optional post-download safety scan for pulled models
+- Exact pinned `vllm==0.36.0` dependency requirement for high-throughput GPU inference (bundles patched `transformers>=5.25.0`, fixing `CVE-2026-145808`)
+- Minimum `transformers>=5.25.0` runtime gate (`check_transformers_version()`) for portable CPU / MPS / low-VRAM GPU execution
+- Safetensors-only model loading (`use_safetensors=True`); pickled `.bin`/`.pt` weights and `.gguf` files are rejected
+- Environment validation before startup (`forgeai doctor --full`)
+- Path and runtime safety checks in `src/forgeai/core/security.py`
+- Fail-closed post-download safety scan (`SecureCacheManager`) for pulled models
 
 ### API Protection
 
 - Dual API surface: Ollama-compatible `/api/*` and OpenAI-compatible `/v1/*` endpoints on local default `127.0.0.1:11434` (container images bind `0.0.0.0:11434`)
 - Optional API key authentication and JWT-based auth flows
-- Route capability checks and RBAC
+- Fail-closed route capability checks and RBAC (including `/api/hardware` and `/api/plan`)
 - Protected `/metrics` endpoint when auth is enabled
 - Structured JSON error responses and request ID propagation
-- Append-only audit logging hooks
-- In-memory rate limiting
+- Append-only hash-chained audit logging hooks
+- In-memory IP + actor rate limiting
 - Streaming support via Newline-Delimited JSON (NDJSON) for Ollama `/api/*` endpoints and Server-Sent Events (SSE) for OpenAI `/v1/*` endpoints
 
 ### Operational Controls
 
-- Dependency vulnerability scanning in CI
+- Dependency vulnerability scanning in CI (`pip-audit --strict`)
+- Trivy filesystem/config/secret scanning and CodeQL analysis on every push, PR, and daily schedule
 - Environment diagnostics through `forgeai doctor --full`
 - Bootstrap API key registration during authenticated server startup
 
 ## Known Security Constraints & System Boundaries
 
-These are deliberate architecture boundaries and operational limits:
-
-- **vLLM-Only Engine**: The project is strictly vLLM-only; alternative backends (such as llama.cpp) have been removed.
-- **Supported GPU Runtime Required**: Inference requires a supported GPU vLLM runtime (`vllm==0.32.0`). The primary bundled image and WSL setup target NVIDIA CUDA. ROCm environments require separate official vLLM packages/images and supported non-TurboQuant KV cache dtypes (`auto`, `fp8`); TurboQuant remains unavailable/deferred on ROCm. CPU inference is intentionally unsupported (no CPU fallback exists).
-- **GGUF Admission Rejection**: Attempting to load `.gguf` files or Ollama Modelfile DSL returns an explicit admission rejection error.
-- **Single Process Daemon**: The server runs as a single process daemon with warm-engine reuse, bounded model count, and `keep_alive` idle eviction.
+- **Safetensors-Only Admission**: All backends load Hugging Face safetensors repositories or verified local safetensors directories. Attempting to load `.gguf`, `.bin`, or `.pt` files or Ollama Modelfile DSL returns an explicit admission rejection error.
+- **vLLM Hardware Scope**: Full-power vLLM execution requires `vllm==0.36.0` on Linux/WSL2 with NVIDIA CUDA (or ROCm). TurboQuant KV-cache quantization requires NVIDIA CUDA Compute Capability `>= 7.5` and remains unavailable/deferred on ROCm.
+- **Portable Execution Scope**: On weaker devices, Apple Silicon Macs, Windows, or CPU-only hosts, ForgeAI automatically adapts using `mlx` (Apple Metal) or `transformers` (PyTorch CPU/MPS/CUDA) while enforcing the exact same safetensors-only, RBAC, rate-limiting, and version-gate controls.
+- **Single Process Daemon**: The server runs as a single process daemon with warm-engine reuse, bounded model count, `keep_alive` idle eviction, and live memory admission control.
 - **Post-Download Scan**: The safety scan is a lightweight sanity check, not a comprehensive malware or poisoned-weight guarantee.
 
 ## Dependency & CVE Mitigation Policy
 
-- `vllm==0.32.0` is strictly pinned for GPU inference.
+- `vllm==0.36.0` is pinned for GPU inference (resolving `CVE-2026-145808` via `transformers>=5.25.0`).
+- `transformers>=5.25.0` and `accelerate>=1.16.0` (resolving `CVE-2026-69112`) are enforced for portable inference.
 - GPU monitoring uses `nvidia-ml-py>=12.0.0`.
-- Python `>=3.12,<3.13` environment isolation.
-- Continuous vulnerability auditing via `pip-audit` and `safety` in CI workflows.
+- Python `>=3.11,<3.15` supported across Linux, macOS, and Windows.
+- Continuous vulnerability auditing via `pip-audit --strict`, Trivy, and CodeQL in CI workflows.
 
 ## Security Architecture
 
 | Layer | Component | Purpose |
 |-------|-----------|---------|
 | Policy | `SECURITY.md` | Disclosure process and supported security stance |
-| Runtime | `src/forgeai/core/security.py` | Version gating, environment validation, GGUF admission rejection |
-| CLI diagnostics | `src/forgeai/cli/commands/doctor.py` | Deployment audit and remediation hints |
-| Model handling | `src/forgeai/models/safety_scanner.py` | Lightweight post-download scan |
+| Runtime | `src/forgeai/core/security.py` | vLLM/Transformers version gating, environment validation, path sanitization |
+| CLI diagnostics | `src/forgeai/cli/commands/doctor.py` | Deployment audit, hardware tier check, and remediation hints |
+| Model handling | `src/forgeai/models/safety_scanner.py` | Fail-closed post-download scan |
 | API auth | `src/forgeai/security/auth.py` | API key, JWT, role handling |
-| API middleware | `src/forgeai/security/middleware.py` | Request enforcement and capability checks |
-| Rate limiting | `src/forgeai/security/rate_limit.py` | In-memory throttling |
-| Audit logging | `src/forgeai/security/compliance/audit_logger.py` | Append-only audit events |
-| CI/CD | `.github/workflows/security.yml` | Automated dependency scanning |
+| API middleware | `src/forgeai/security/middleware.py` | Request enforcement and fail-closed capability checks |
+| Rate limiting | `src/forgeai/security/rate_limit.py` | In-memory IP + actor throttling |
+| Audit logging | `src/forgeai/security/compliance/audit_logger.py` | Append-only hash-chained audit events |
+| CI/CD | `.github/workflows/security.yml` | Automated dependency, Trivy, and CodeQL scanning |
 
 ## Deployment Recommendations
 
@@ -111,15 +113,15 @@ For production-like use:
 
 ## Vulnerability Scan Ignores
 
-CI (`.github/workflows/security.yml`) fails on findings. Documented exceptions:
+CI (`.github/workflows/security.yml`) runs `pip-audit --strict` and fails on findings. Current documented upstream-unfixed exceptions:
 
-| Tool | ID | Reason |
-|------|----|--------|
-| pip-audit | `CVE-2025-69872` | Accepted upstream/transitive advisory; re-evaluate when a fixed release exists |
-| pip-audit | `PYSEC-2026-161` | Accepted upstream/transitive advisory; re-evaluate when a fixed release exists |
-| safety | `86338`, `73285` | Accepted advisories; re-evaluate when a fixed release exists |
+| Tool | ID | Package | Reason |
+|------|----|---------|--------|
+| pip-audit | `PYSEC-2026-3447` (`GHSA-h35f-9h28-mq5c`) | `setuptools<81` | Required upstream by `vllm==0.36.0`; affects macOS sdist `MANIFEST.in` matching only (unused at runtime; isolated build backend pinned to `setuptools>=84.1.0`) |
+| pip-audit | `GHSA-xmj3-9gf7-h52w` | `setuptools<81` | Required upstream by `vllm==0.36.0`; affects Windows legacy `Wheel.install_as_egg()` only (unused at runtime; isolated build backend pinned to `setuptools>=84.1.0`) |
+| pip-audit | `CVE-2026-137940` (`GHSA-rr9w-vmjp-9cg9`) | `pillow==13.0.0` | Latest upstream Pillow has no patched release yet (pulled transitively by `vllm==0.36.0`); affects `PIL.ImageMath` integer divide/modulo only, which ForgeAI never imports or calls |
 
-A Trivy filesystem/config scan also runs on every push and pull request.
+A Trivy filesystem/config scan and CodeQL analysis also run on every push, pull request, and daily schedule.
 
 ## Related Documentation
 

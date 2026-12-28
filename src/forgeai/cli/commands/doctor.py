@@ -1,4 +1,4 @@
-"""forgeai doctor — Automated diagnostics and deployment audit reports."""
+"""forgeai doctor — Automated hardware-adaptive diagnostics and deployment audit reports."""
 
 from __future__ import annotations
 
@@ -18,17 +18,17 @@ app = typer.Typer(invoke_without_command=True)
 
 
 def check_python_version(sys_version_info: Sequence[int] | None = None) -> tuple[bool, str]:
-    """Check Python version requirement: >= 3.12, < 3.13 (Python 3.12)."""
+    """Check Python version requirement: >= 3.11, < 3.15."""
     if sys_version_info is None:
         sys_version_info = tuple(sys.version_info[:3])
     py_ver = f"{sys_version_info[0]}.{sys_version_info[1]}.{sys_version_info[2]}"
-    py_ok = (3, 12) <= (sys_version_info[0], sys_version_info[1]) < (3, 13)
-    detail = f"Installed: {py_ver}" if py_ok else f"Installed: {py_ver} → Upgrade to Python 3.12"
+    py_ok = (3, 11) <= (sys_version_info[0], sys_version_info[1]) < (3, 15)
+    detail = f"Installed: {py_ver}" if py_ok else f"Installed: {py_ver} → Use Python 3.11-3.14"
     return py_ok, detail
 
 
 def check_vllm_diagnostic(vllm_module: Any = None) -> tuple[bool, str]:
-    """Check the exact vLLM version required by the ForgeAI runtime contract."""
+    """Check the pinned vLLM version required by the ForgeAI high-throughput GPU contract."""
     from forgeai.core.security import REQUIRED_VLLM_VERSION, vllm_version_matches
 
     remediation = f"pip install 'vllm=={REQUIRED_VLLM_VERSION}'"
@@ -58,13 +58,18 @@ def check_platform_diagnostic(
     system_name: str | None = None,
     release_str: str | None = None,
     is_wsl: bool | None = None,
+    machine_arch: str | None = None,
 ) -> tuple[bool, str]:
     """
-    Check runtime OS platform support (Linux / WSL2 required).
-    Native Windows, macOS (Metal), and Intel/CPU inference are unsupported.
+    Check runtime OS platform support across the adaptive backend matrix.
+
+    - Linux / WSL2: Full power vLLM (CUDA/ROCm) + portable Transformers (GPU/CPU)
+    - macOS (Apple Silicon): Native Metal MLX + Transformers (MPS/CPU)
+    - macOS (Intel) / Windows: Adaptive Transformers (CUDA/CPU)
     """
     sys_name = system_name if system_name is not None else platform.system()
     rel_str = release_str if release_str is not None else platform.release()
+    arch = (machine_arch if machine_arch is not None else platform.machine()).lower()
 
     if is_wsl is None:
         is_wsl = sys_name == "Linux" and (
@@ -76,9 +81,15 @@ def check_platform_diagnostic(
 
     if sys_name == "Linux":
         if is_wsl:
-            return True, "Linux (WSL2 supported)"
-        return True, "Linux (native supported)"
-    return False, f"{sys_name} unsupported — Linux or WSL2 required for vLLM engine execution"
+            return True, "Linux (WSL2 supported — vLLM CUDA + adaptive Transformers)"
+        return True, "Linux (native supported — vLLM CUDA/ROCm + adaptive Transformers)"
+    if sys_name == "Darwin":
+        if arch in ("arm64", "aarch64"):
+            return True, "macOS Apple Silicon (supported — native Metal MLX + Transformers MPS/CPU)"
+        return True, "macOS x86_64 (supported — portable Transformers CPU)"
+    if sys_name == "Windows":
+        return True, "Windows (supported — adaptive Transformers CUDA/CPU; use WSL2 for vLLM)"
+    return False, f"{sys_name} unrecognized platform"
 
 
 def check_gpu_and_turboquant_diagnostic(
@@ -122,8 +133,8 @@ def check_gpu_and_turboquant_diagnostic(
 
     gpu_ok = gpu_count > 0
     if not gpu_ok:
-        results.append(("GPU available", False, "0 GPUs detected → Check NVIDIA drivers"))
-        results.append(("TurboQuant readiness", False, "Unsupported (no NVIDIA CUDA GPU detected)"))
+        results.append(("GPU available", False, "0 discrete NVIDIA GPUs detected (portable/Metal/CPU mode active)"))
+        results.append(("TurboQuant readiness", False, "Unsupported (requires NVIDIA CUDA CC >= 7.5)"))
         return results
 
     first_gpu_name = getattr(gpus[0], "name", "GPU") if gpus else "GPU"
@@ -156,34 +167,68 @@ def check_gpu_and_turboquant_diagnostic(
 def doctor(
     full: bool = typer.Option(False, "--full", help="Run full audit report"),
 ) -> None:
-    """System diagnostics with actionable remediation and deployment audit report."""
+    """System diagnostics with adaptive hardware profile, remediation, and deployment audit report."""
     from rich.table import Table
+
     console.print("\n[bold cyan]ForgeAI Doctor[/bold cyan]\n")
     from forgeai.core.security import REQUIRED_VLLM_VERSION
     from forgeai.core.telemetry import track_event
+    from forgeai.utils.hardware import detect_hardware
 
     track_event("command.doctor")
 
+    hw = detect_hardware(refresh=True)
     checks: list[tuple[str, bool, str]] = []
 
     py_ok, py_detail = check_python_version()
-    checks.append(("Python >= 3.12, < 3.13", py_ok, py_detail))
-
-    vllm_ok, vllm_detail = check_vllm_diagnostic()
-    checks.append((f"vLLM == {REQUIRED_VLLM_VERSION}", vllm_ok, vllm_detail))
+    checks.append(("Python >= 3.11, < 3.15", py_ok, py_detail))
 
     plat_ok, plat_detail = check_platform_diagnostic()
-    checks.append(("Platform (Linux / WSL2)", plat_ok, plat_detail))
+    checks.append(("Platform", plat_ok, plat_detail))
 
-    gpu_checks = check_gpu_and_turboquant_diagnostic()
-    checks.extend(gpu_checks)
+    avail_engines = hw.installed_backends.available_inference_backends(
+        is_apple_silicon=hw.apple_silicon.is_apple_silicon
+    )
+    if avail_engines:
+        checks.append((
+            "Adaptive inference engines",
+            True,
+            f"Ready: {', '.join(avail_engines)} (tier={hw.tier.value}, accel={hw.accelerator_kind})",
+        ))
+    else:
+        hint = "pip install 'forgeai[gpu]'" if (hw.os_name == "Linux" and hw.has_discrete_gpu) else "pip install 'forgeai[portable]'"
+        checks.append((
+            "Adaptive inference engines",
+            False,
+            f"None installed → {hint}",
+        ))
 
-    cuda_home = os.environ.get("CUDA_HOME") or os.environ.get("CUDA_PATH")
     checks.append((
-        "CUDA configured",
-        bool(cuda_home),
-        f"CUDA_HOME={cuda_home}" if cuda_home else "Not set → Set CUDA_HOME",
+        "Host memory & CPU",
+        hw.cpu.available_ram_mb >= 2048.0,
+        f"{hw.cpu.physical_cores} physical cores | "
+        f"{hw.cpu.available_ram_mb / 1024:.1f}/{hw.cpu.total_ram_mb / 1024:.1f} GiB RAM free",
     ))
+
+    if hw.apple_silicon.is_apple_silicon:
+        checks.append((
+            "Apple Silicon Metal",
+            True,
+            f"{hw.apple_silicon.chip_name} — {hw.apple_silicon.gpu_budget_mb / 1024:.1f} GiB safe Metal budget",
+        ))
+    else:
+        vllm_ok, vllm_detail = check_vllm_diagnostic()
+        checks.append((f"vLLM == {REQUIRED_VLLM_VERSION}", vllm_ok, vllm_detail))
+
+        gpu_checks = check_gpu_and_turboquant_diagnostic(gpu_topology=hw.gpu_topology, is_rocm=hw.is_rocm)
+        checks.extend(gpu_checks)
+
+        cuda_home = os.environ.get("CUDA_HOME") or os.environ.get("CUDA_PATH")
+        checks.append((
+            "CUDA configured",
+            bool(cuda_home) or not hw.has_cuda,
+            f"CUDA_HOME={cuda_home}" if cuda_home else ("Not needed in CPU mode" if not hw.has_cuda else "Not set → Set CUDA_HOME"),
+        ))
 
     dependency_checks = [
         ("typer", "typer"),
@@ -233,17 +278,21 @@ def doctor(
     )
 
     if full:
-        _print_audit_report(checks, score)
+        _print_audit_report(checks, score, hw.tier.value)
 
 
-def _print_audit_report(checks: list[tuple[str, bool, str]], score: float) -> None:
+def _print_audit_report(
+    checks: list[tuple[str, bool, str]], score: float, hardware_tier: str = "unknown"
+) -> None:
     """Generate full deployment audit report."""
     from rich.panel import Panel
+
     report = (
         f"[bold]Deployment Audit Report[/bold]\n"
         f"Date:     {datetime.now(UTC).strftime('%Y-%m-%d %H:%M UTC')}\n"
         f"Platform: {platform.system()} {platform.release()}\n"
         f"Python:   {sys.version.split()[0]}\n"
+        f"Tier:     {hardware_tier}\n"
         f"Score:    {score:.0f}/100\n\n"
         f"[bold]{'Security' if score >= 80 else 'Risk'} Assessment:[/bold]\n"
     )

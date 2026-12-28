@@ -33,6 +33,8 @@ def ps(
 
     table = Table(title="Running Models", show_lines=True)
     table.add_column("NAME", style="cyan", no_wrap=True, overflow="ignore")
+    table.add_column("BACKEND")
+    table.add_column("DEVICE")
     table.add_column("EXPIRATION")
     table.add_column("VRAM", justify="right")
     table.add_column("FORMAT")
@@ -45,10 +47,12 @@ def ps(
         vram_bytes = item.get("size_vram") or 0
         vram_str = format_size(int(vram_bytes)) if isinstance(vram_bytes, (int, float)) and vram_bytes > 0 else "Unknown"
         details = item.get("details", {}) or {}
+        backend_name = details.get("backend") or details.get("family", "auto")
+        device_name = details.get("device", "auto")
         fmt = details.get("format", "safetensors")
         quant = details.get("weight_quantization") or details.get("quantization_level", "none")
         kv_cache = details.get("kv_cache_dtype", "auto")
 
-        table.add_row(name, expires, vram_str, fmt, quant, kv_cache)
+        table.add_row(name, str(backend_name), str(device_name), expires, vram_str, fmt, quant, kv_cache)
 
     console.print(table)

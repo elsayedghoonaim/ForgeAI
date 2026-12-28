@@ -188,8 +188,8 @@ class BenchmarkCLITests(unittest.TestCase):
 
 
 class ExactVllmVersionCheckerTests(unittest.TestCase):
-    def test_accepts_exact_0_30_0_and_local_build_metadata(self) -> None:
-        for ver in ["0.32.0", "0.32.0+cu129", "0.32.0+rocm6.0"]:
+    def test_accepts_exact_0_36_0_and_local_build_metadata(self) -> None:
+        for ver in ["0.36.0", "0.36.0+cu129", "0.36.0+rocm6.0"]:
             mock_vllm = ModuleType("vllm")
             mock_vllm.__version__ = ver
             with self.subTest(version=ver):
@@ -209,34 +209,34 @@ class ExactVllmVersionCheckerTests(unittest.TestCase):
         self.assertIn("Cannot determine vLLM version", str(ctx.exception))
 
     def test_rejects_older_versions(self) -> None:
-        for ver in ["0.14.0", "0.28.0", "0.29.0", "0.29.1", "0.30.0", "0.31.0"]:
+        for ver in ["0.14.0", "0.28.0", "0.29.0", "0.30.0", "0.32.0", "0.35.0"]:
             mock_vllm = ModuleType("vllm")
             mock_vllm.__version__ = ver
             with self.subTest(version=ver):
                 with self.assertRaises(RuntimeError) as ctx:
                     check_required_vllm_version(vllm_module=mock_vllm, announce_success=False)
-                self.assertIn("ForgeAI requires exact vLLM version 0.32.0", str(ctx.exception))
+                self.assertIn("ForgeAI requires exact vLLM version 0.36.0", str(ctx.exception))
 
     def test_rejects_newer_versions(self) -> None:
-        for ver in ["0.32.1", "0.33.0"]:
+        for ver in ["0.36.1", "0.37.0"]:
             mock_vllm = ModuleType("vllm")
             mock_vllm.__version__ = ver
             with self.subTest(version=ver):
                 with self.assertRaises(RuntimeError) as ctx:
                     check_required_vllm_version(vllm_module=mock_vllm, announce_success=False)
-                self.assertIn("ForgeAI requires exact vLLM version 0.32.0", str(ctx.exception))
+                self.assertIn("ForgeAI requires exact vLLM version 0.36.0", str(ctx.exception))
 
     def test_rejects_prerelease_and_dev_versions(self) -> None:
-        for ver in ["0.32.0rc1", "0.32.0.dev0"]:
+        for ver in ["0.36.0rc1", "0.36.0.dev0"]:
             mock_vllm = ModuleType("vllm")
             mock_vllm.__version__ = ver
             with self.subTest(version=ver):
                 with self.assertRaises(RuntimeError) as ctx:
                     check_required_vllm_version(vllm_module=mock_vllm, announce_success=False)
-                self.assertIn("ForgeAI requires exact vLLM version 0.32.0", str(ctx.exception))
+                self.assertIn("ForgeAI requires exact vLLM version 0.36.0", str(ctx.exception))
 
     def test_rejects_malformed_versions(self) -> None:
-        for ver in ["not-a-valid-version", "0.32.0.invalid!"]:
+        for ver in ["not-a-valid-version", "0.36.0.invalid!"]:
             mock_vllm = ModuleType("vllm")
             mock_vllm.__version__ = ver
             with self.subTest(version=ver):
@@ -268,19 +268,20 @@ class BackendVersionEnforcementTests(unittest.TestCase):
 
 class DoctorDiagnosticContractTests(unittest.TestCase):
     def test_doctor_python_version_check(self) -> None:
-        ok, detail = check_python_version((3, 12, 1))
-        self.assertTrue(ok)
-        self.assertIn("3.12.1", detail)
+        for ver in [(3, 11, 9), (3, 12, 1), (3, 13, 0), (3, 14, 2)]:
+            ok, detail = check_python_version(ver)
+            self.assertTrue(ok)
+            self.assertIn(f"{ver[0]}.{ver[1]}.{ver[2]}", detail)
 
-        ok, detail = check_python_version((3, 11, 9))
+        ok, detail = check_python_version((3, 10, 12))
         self.assertFalse(ok)
-        self.assertIn("Upgrade to Python 3.12", detail)
+        self.assertIn("Use Python 3.11-3.14", detail)
 
-        ok, detail = check_python_version((3, 13, 0))
+        ok, detail = check_python_version((3, 15, 0))
         self.assertFalse(ok)
 
     def test_doctor_vllm_exact_check(self) -> None:
-        for ver in ["0.32.0", "0.32.0+cu129", "0.32.0+rocm6.0"]:
+        for ver in ["0.36.0", "0.36.0+cu129", "0.36.0+rocm6.0"]:
             mock_vllm = ModuleType("vllm")
             mock_vllm.__version__ = ver
             with self.subTest(version=ver):
@@ -297,12 +298,12 @@ class DoctorDiagnosticContractTests(unittest.TestCase):
         mock_vllm.__version__ = "not-a-valid-version"
         ok, detail = check_vllm_diagnostic(mock_vllm)
         self.assertFalse(ok)
-        self.assertIn("Installed: not-a-valid-version → pip install 'vllm==0.32.0'", detail)
+        self.assertIn("Installed: not-a-valid-version → pip install 'vllm==0.36.0'", detail)
 
         mock_vllm.__version__ = None
         ok, detail = check_vllm_diagnostic(mock_vllm)
         self.assertFalse(ok)
-        self.assertIn("Installed: unknown → pip install 'vllm==0.32.0'", detail)
+        self.assertIn("Installed: unknown → pip install 'vllm==0.36.0'", detail)
 
         ok, detail = check_vllm_diagnostic(vllm_module=False)
         self.assertFalse(ok)
@@ -311,19 +312,23 @@ class DoctorDiagnosticContractTests(unittest.TestCase):
     def test_doctor_platform_diagnostic(self) -> None:
         ok, detail = check_platform_diagnostic(system_name="Linux", is_wsl=False)
         self.assertTrue(ok)
-        self.assertIn("Linux (native supported)", detail)
+        self.assertIn("Linux (native supported", detail)
 
         ok, detail = check_platform_diagnostic(system_name="Linux", is_wsl=True)
         self.assertTrue(ok)
-        self.assertIn("Linux (WSL2 supported)", detail)
+        self.assertIn("Linux (WSL2 supported", detail)
 
         ok, detail = check_platform_diagnostic(system_name="Windows")
-        self.assertFalse(ok)
-        self.assertIn("Windows unsupported", detail)
+        self.assertTrue(ok)
+        self.assertIn("Windows (supported", detail)
 
-        ok, detail = check_platform_diagnostic(system_name="Darwin")
-        self.assertFalse(ok)
-        self.assertIn("Darwin unsupported", detail)
+        ok, detail = check_platform_diagnostic(system_name="Darwin", machine_arch="arm64")
+        self.assertTrue(ok)
+        self.assertIn("Apple Silicon", detail)
+
+        ok, detail = check_platform_diagnostic(system_name="Darwin", machine_arch="x86_64")
+        self.assertTrue(ok)
+        self.assertIn("macOS x86_64", detail)
 
     def test_doctor_cuda_rocm_cpu_diagnostics(self) -> None:
         mock_gpu = MagicMock()

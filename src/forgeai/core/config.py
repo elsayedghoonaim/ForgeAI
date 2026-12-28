@@ -1,4 +1,4 @@
-"""Configuration management for the ForgeAI vLLM runtime."""
+"""Configuration management for the ForgeAI hardware-adaptive runtime."""
 
 from __future__ import annotations
 
@@ -12,19 +12,24 @@ from pydantic_settings import BaseSettings
 
 
 class BackendType(str, Enum):
-    """Known backend identifiers."""
+    """Supported inference backend identifiers."""
 
+    AUTO = "auto"
     VLLM = "vllm"
+    MLX = "mlx"
+    TRANSFORMERS = "transformers"
 
 
 class QuantizationType(str, Enum):
-    """Known quantization identifiers."""
+    """Known weight quantization identifiers."""
 
     NONE = "none"
     AWQ = "awq"
     GPTQ = "gptq"
     FP8 = "fp8"
     BITSANDBYTES = "bitsandbytes"
+    INT8 = "int8"
+    INT4 = "int4"
     AUTO = "auto"
 
 
@@ -32,6 +37,12 @@ class QuantizationType(str, Enum):
 # and saved profiles. ``turboquant_3bit_nc`` is a POC-only profile and is rejected.
 RUNTIME_KV_CACHE_DTYPES: tuple[str, ...] = ("auto", "fp8", "turboquant_k8v4", "turboquant_4bit_nc")
 POC_ONLY_KV_CACHE_DTYPES: frozenset[str] = frozenset({"turboquant_3bit_nc"})
+
+SUPPORTED_BACKEND_NAMES: frozenset[str] = frozenset({e.value for e in BackendType})
+LEGACY_LLAMACPP_BACKEND_NAMES: frozenset[str] = frozenset(
+    {"llama_cpp", "llamacpp", "llama-cpp", "llama.cpp", "gguf"}
+)
+VALID_DEVICES: frozenset[str] = frozenset({"auto", "cuda", "rocm", "mps", "cpu"})
 
 
 def normalize_kv_cache_dtype(value: Any) -> str:
@@ -58,7 +69,7 @@ def reject_gguf(model: str | None) -> None:
     if is_gguf_reference(model):
         raise ValueError(
             f"ERROR: GGUF model format is unsupported in ForgeAI v2.0+ (model: {str(model).strip()!r}). "
-            "llama.cpp has been removed in favor of vLLM. "
+            "llama.cpp has been removed in favor of safetensors-native backends (vLLM, MLX, Transformers). "
             "Remediation: Specify a Hugging Face repo ID or local safetensors directory."
         )
 
@@ -76,7 +87,7 @@ class KVCacheSettings(BaseSettings):
 
 class DevToolSettings(BaseSettings):
     """
-    Central configuration for vLLM DevTool.
+    Central configuration for ForgeAI runtime and server.
 
     All settings can be overridden via environment variables prefixed with
     ``forgeai_``.
@@ -92,16 +103,25 @@ class DevToolSettings(BaseSettings):
     max_model_len: int | None = Field(default=None, ge=1, description="Maximum context length")
     trust_remote_code: bool = Field(default=False, description="Allow remote code execution")
 
-
-
-    # --- Backend ---
-    backend: BackendType | None = Field(default=BackendType.VLLM, description="Inference backend")
+    # --- Backend & Hardware Adaptation ---
+    backend: BackendType = Field(
+        default=BackendType.AUTO,
+        description="Inference backend (auto, vllm, mlx, transformers)",
+    )
+    auto_tune: bool = Field(
+        default=True,
+        description="Automatically adapt backend, memory budget, parallelism, and OOM fallbacks to hardware",
+    )
+    device: str = Field(
+        default="auto",
+        description="Compute device preference (auto, cuda, rocm, mps, cpu)",
+    )
     quantization: QuantizationType = Field(
         default=QuantizationType.AUTO,
         description="Quantization format",
     )
 
-    # --- GPU / Parallelism ---
+    # --- GPU / CPU / Parallelism ---
     tensor_parallel_size: int = Field(default=1, ge=1, description="Tensor parallel GPUs")
     pipeline_parallel_size: int = Field(default=1, ge=1, description="Pipeline parallel GPUs")
     dtype: str = Field(default="auto", description="Model weights data type")
@@ -121,9 +141,27 @@ class DevToolSettings(BaseSettings):
         description="Maximum tokens scheduled in a single batch",
     )
     max_num_seqs: int = Field(default=4, ge=1, description="Max concurrent sequences")
+    cpu_offload_gb: float = Field(
+        default=0.0,
+        ge=0.0,
+        description="GiB of model weights per GPU to offload to host RAM (vLLM)",
+    )
+    enable_prefix_caching: bool | None = Field(
+        default=None,
+        description="Enable automatic prefix caching when supported (vLLM)",
+    )
+    enable_chunked_prefill: bool | None = Field(
+        default=None,
+        description="Enable chunked prefill to bound peak prefill memory (vLLM)",
+    )
+    cpu_threads: int | None = Field(
+        default=None,
+        ge=1,
+        description="CPU inference thread count (portable/CPU backend)",
+    )
 
     # --- Shared Engine Lifecycle & Admission ---
-    max_loaded_models: int = Field(default=1, ge=1, description="Max loaded engines in VRAM")
+    max_loaded_models: int = Field(default=1, ge=1, description="Max loaded engines in memory")
     load_concurrency: int = Field(default=1, ge=1, description="Model load concurrency limit")
     request_queue_depth: int = Field(default=32, ge=1, description="Max queued load requests")
     default_keep_alive: str = Field(default="5m", description="Default engine keep_alive TTL")
@@ -164,7 +202,7 @@ class DevToolSettings(BaseSettings):
     telemetry_enabled: bool = Field(default=False, description="Enable opt-in telemetry")
 
     # --- Security ---
-    enforce_version_check: bool = Field(default=True, description="Block vulnerable vLLM versions")
+    enforce_version_check: bool = Field(default=True, description="Block vulnerable engine versions")
     enable_safety_scan: bool = Field(default=True, description="Run a post-download safety scan")
     audit_logging_enabled: bool = Field(default=True, description="Enable audit logging")
     rate_limit_enabled: bool = Field(default=True, description="Enable in-memory rate limiting")
@@ -226,6 +264,16 @@ class DevToolSettings(BaseSettings):
     def validate_kv_cache_dtype(cls, value: str) -> str:
         return normalize_kv_cache_dtype(value)
 
+    @field_validator("device", mode="before")
+    @classmethod
+    def validate_device(cls, value: Any) -> str:
+        val = value.lower().strip() if isinstance(value, str) else "auto"
+        if val not in VALID_DEVICES:
+            raise ValueError(
+                f"Invalid device '{value}'. Must be one of {sorted(VALID_DEVICES)}."
+            )
+        return val
+
     @model_validator(mode="before")
     @classmethod
     def reject_legacy_llamacpp_options(cls, values: Any) -> Any:
@@ -244,7 +292,7 @@ class DevToolSettings(BaseSettings):
         elif (backend_enum_val := getattr(backend_val, "value", None)) is not None:
             backend_str = str(backend_enum_val).lower().strip()
 
-        is_legacy_backend = bool(backend_str) and backend_str != "vllm"
+        is_legacy_backend = bool(backend_str) and backend_str not in SUPPORTED_BACKEND_NAMES
 
         quant_val = values.get("quantization")
         quant_str = ""
@@ -258,8 +306,8 @@ class DevToolSettings(BaseSettings):
         if is_legacy_quant:
             raise ValueError(
                 f"ERROR: GGUF model format and quantization variants are unsupported in ForgeAI v2.0+ (quantization={quant_val!r}). "
-                "llama.cpp has been removed in favor of vLLM. "
-                "Remediation: Specify Hugging Face repo IDs or local safetensors directories and vLLM-compatible settings."
+                "llama.cpp has been removed in favor of safetensors-native backends (vLLM, MLX, Transformers). "
+                "Remediation: Specify Hugging Face repo IDs or local safetensors directories."
             )
 
         if detected_legacy or is_legacy_backend:
@@ -271,8 +319,8 @@ class DevToolSettings(BaseSettings):
 
             raise ValueError(
                 f"ERROR: llama.cpp backend and legacy options have been removed in ForgeAI v2.0+ ({', '.join(reasons)}). "
-                "vLLM is now the sole inference engine. "
-                "Remediation: Specify Hugging Face repo IDs or local safetensors directories and vLLM-compatible settings."
+                f"Supported backends are: {', '.join(sorted(SUPPORTED_BACKEND_NAMES))}. "
+                "Remediation: Specify Hugging Face repo IDs or local safetensors directories and ForgeAI v2+ settings."
             )
         return values
 
@@ -313,7 +361,12 @@ class DevToolSettings(BaseSettings):
             kwargs["revision"] = self.revision
         if self.enforce_eager:
             kwargs["enforce_eager"] = True
-
+        if self.cpu_offload_gb > 0:
+            kwargs["cpu_offload_gb"] = float(self.cpu_offload_gb)
+        if self.enable_prefix_caching is not None:
+            kwargs["enable_prefix_caching"] = self.enable_prefix_caching
+        if self.enable_chunked_prefill is not None:
+            kwargs["enable_chunked_prefill"] = self.enable_chunked_prefill
         if self.max_num_batched_tokens:
             kwargs["max_num_batched_tokens"] = self.max_num_batched_tokens
         if self.max_model_len:
@@ -322,5 +375,8 @@ class DevToolSettings(BaseSettings):
             QuantizationType.AUTO,
             QuantizationType.NONE,
         ):
-            kwargs["quantization"] = self.quantization.value
+            if self.quantization in (QuantizationType.INT4, QuantizationType.INT8):
+                kwargs["quantization"] = "bitsandbytes"
+            else:
+                kwargs["quantization"] = self.quantization.value
         return kwargs

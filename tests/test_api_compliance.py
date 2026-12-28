@@ -45,7 +45,7 @@ class ApiComplianceTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError) as ctx:
             DevToolSettings(model_name="model.gguf")
         self.assertIn("GGUF model format is unsupported in ForgeAI v2.0+", str(ctx.exception))
-        self.assertIn("llama.cpp has been removed in favor of vLLM", str(ctx.exception))
+        self.assertIn("llama.cpp has been removed", str(ctx.exception))
 
         # 2. Factory boundary rejection using validation-bypass object
         bypassed_settings = DevToolSettings.model_construct(model_name="model.gguf")
@@ -59,7 +59,7 @@ class ApiComplianceTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError) as ctx_backend:
             DevToolSettings(backend="llama_cpp")  # type: ignore[arg-type]
         self.assertIn("llama.cpp backend and legacy options have been removed", str(ctx_backend.exception))
-        self.assertIn("vLLM is now the sole inference engine", str(ctx_backend.exception))
+        self.assertIn("Supported backends are:", str(ctx_backend.exception))
 
         # 2. Removed field n_ctx
         with self.assertRaises(ValueError) as ctx_nctx:

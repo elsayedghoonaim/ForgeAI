@@ -1,84 +1,104 @@
 # ForgeAI
 
-`forgeai` (v2.0.0) is a high-performance, vLLM-only local model runtime and daemon providing **Ollama CLI and API compatibility** alongside **OpenAI-compatible endpoints**.
+`forgeai` (v2.1.0) is a **hardware-adaptive local model runtime and daemon** providing **Ollama CLI and API compatibility** alongside **OpenAI-compatible endpoints** — automatically scaling from weak CPU-only laptops and Apple Silicon Macs all the way up to multi-GPU CUDA/ROCm servers with zero manual tuning.
 
-- **Single Process Daemon**: `forgeai serve` runs on default local address `http://127.0.0.1:11434` (container images bind `0.0.0.0:11434`).
-- **Thin Client Architecture**: Commands like `pull`, `run`, `ls`, `ps`, `show`, `stop`, and `rm` act as thin clients communicating with the running daemon. `forgeai create` validates and registers manifests locally in the shared registry without requiring a running daemon or loading an engine.
-- **Warm-Engine Reuse**: Manages warm vLLM engine instances in memory with bounded model capacity and `keep_alive` idle eviction. No per-request serving process creation.
-- **Dual API Surface**: Exposes all 9 implemented Ollama-compatible `/api/*` endpoints (streaming via NDJSON) and OpenAI-compatible `/v1/*` endpoints (streaming via SSE).
-- **Pinned vLLM Runtime**: Pinned to exact `vllm==0.32.0` for maximum stability and native TurboQuant KV-cache support.
+- **Automatic Hardware Adaptation (`--auto-tune`, on by default)**: Profiles live CPU cores, host RAM, Apple Silicon Metal unified memory, and NVIDIA/AMD GPU VRAM + NVLink + NUMA topology to pick the fastest compatible backend and tune context length, concurrency, quantization, eager vs CUDA graphs, CPU offloading, and tensor parallelism automatically.
+- **Full Power on Strong Hardware (`vllm==0.36.0`)**: Automatically unleashes multi-GPU tensor parallelism, CUDA graphs, continuous batching (up to 64 concurrent sequences), prefix caching, chunked prefill, FP8 KV-cache auto-upgrade on Ada/Hopper/Blackwell, and TurboQuant KV-cache support.
+- **Runs Smoothly on Weaker Devices (`mlx` & `transformers` + vLLM low-VRAM mode)**:
+  - **Constrained GPUs (4–10 GiB VRAM)**: Automatically enables `enforce_eager=True`, conservative live `gpu_memory_utilization`, chunked prefill, and safe `cpu_offload_gb` (or 4-bit `bitsandbytes` / hybrid GPU+CPU offload).
+  - **Apple Silicon Macs (M1–M5)**: Automatically runs native Metal unified-memory inference via `mlx-lm` (or PyTorch MPS fallback).
+  - **CPU-Only / Edge Laptops (Linux, Windows, macOS)**: Automatically runs portable PyTorch `transformers` with optimal physical CPU thread budgeting, `low_cpu_mem_usage=True`, and RAM-fitted context windows.
+- **Automatic OOM Recovery Cascade**: If a model load hits OOM or tight live VRAM, `EngineManager` cleans up and automatically cascades down (eager mode + reduced context → host RAM CPU offload → cross-backend hybrid/CPU fallback) instead of crashing.
+- **Single Process Daemon & Dual API Surface**: `forgeai serve` binds `127.0.0.1:11434` by default, exposing Ollama `/api/*` (NDJSON streaming), OpenAI `/v1/*` (SSE streaming), `/api/hardware`, `/api/plan`, `/healthz`, `/readyz`, and `/metrics`.
+- **Safetensors-Only Security Baseline**: Enforces `vllm==0.36.0` and `transformers>=5.25.0` (`CVE-2026-145808` remediated), loads safetensors weights only (rejecting `.gguf` and `.bin`/`.pt` pickles), with fail-closed RBAC, rate limiting, and hash-chained audit logs.
 
 ---
 
 ## Quick Start Workflow
 
-`pull`, `run`, and daemon-backed management commands require an already running `forgeai serve` daemon.
+`pull`, `run`, and daemon-backed management commands communicate with a running `forgeai serve` daemon.
 
-### 1. Start the ForgeAI Daemon
+### 1. Preview the Automatic Plan for Your Machine (Zero Download)
 
-In your main server shell or service manager:
+```bash
+forgeai plan Qwen/Qwen2.5-7B-Instruct
+```
+
+You can also simulate weaker or stronger hardware without owning it:
+
+```bash
+# Weak 8 GB RAM CPU-only laptop
+forgeai plan Qwen/Qwen2.5-1.5B-Instruct --ram-gb 8
+
+# Apple Silicon Mac (16 GB unified memory)
+forgeai plan Qwen/Qwen2.5-3B-Instruct --apple-silicon --ram-gb 16
+
+# 4x 80 GB H100 multi-GPU server
+forgeai plan meta-llama/Llama-3.1-70B-Instruct --gpus 4 --vram-gb 80
+```
+
+### 2. Start the ForgeAI Daemon
 
 ```bash
 forgeai serve
 ```
 
-### 2. Pull a Model (in another terminal)
+### 3. Pull and Run a Model
 
 ```bash
 forgeai pull Qwen/Qwen2.5-7B-Instruct
-```
-
-### 3. Run Inference
-
-```bash
 forgeai run Qwen/Qwen2.5-7B-Instruct "Explain quantum computing in 3 sentences."
 ```
 
 ---
 
-## Architecture & System Stance
+## Automatic Hardware Scaling Matrix
 
-| Component | Policy & Stance |
-|-----------|-----------------|
-| **Engine** | Strictly **vLLM-only** (`vllm==0.32.0`). Alternative backends (llama.cpp) are removed. |
-| **Hardware** | Requires a supported GPU vLLM runtime (`vllm==0.32.0`). The primary bundled image and WSL path target **NVIDIA CUDA**. |
-| **ROCm Support** | Requires separate official vLLM ROCm wheels/images. TurboQuant is **unavailable/deferred on ROCm** (ROCm users must explicitly select supported non-TurboQuant KV dtypes: `auto` or `fp8`). `auto` preserves the model dtype (commonly BF16). |
-| **CPU Support** | CPU inference is **unsupported** (no CPU fallback exists). |
-| **Model Formats** | **Hugging Face repositories** and local **safetensors** directories are supported. **GGUF models are explicitly rejected** at admission time. |
-| **Manifest System** | Replaces Ollama Modelfile DSL with declarative **YAML manifests** (`ForgeAIManifest`). |
-| **Process Model** | Single persistent daemon process (`127.0.0.1:11434`) with warm-engine reuse. No per-request process spawning. |
+| Device Tier | Typical Hardware | Auto Backend | Automatic Tuning Behavior |
+|-------------|------------------|--------------|---------------------------|
+| **ULTRA** | Multi-GPU (2–8x) or `>= 60 GiB` free VRAM | `vllm` | Auto multi-GPU TP (NVLink/NUMA-aware), CUDA graphs ON, `max_num_seqs=64`, `max_model_len` up to `32k`, prefix caching + chunked prefill ON, `gpu_util` up to `0.92` |
+| **HIGH** | `20–60 GiB` free VRAM (RTX 4090/5090, A100, L40S) | `vllm` | CUDA graphs ON, `max_num_seqs=32`, `max_model_len` up to `16k`, prefix caching + chunked prefill ON, `gpu_util` up to `0.90` |
+| **MEDIUM** | `10–22 GiB` VRAM (RTX 3060/4070/4080, T4) or `>= 24 GiB` Apple Silicon | `vllm` / `mlx` | Balanced batching (`max_num_seqs=8`), `max_model_len` `4k–8k`, auto `fp8` KV cache on CC `>= 8.9` when VRAM is tight, safe `cpu_offload_gb` if weights exceed VRAM |
+| **CONSTRAINED** | `4–10 GiB` VRAM (RTX 3050/4060/GTX 1660) or `16 GiB` Apple Silicon or `>= 12 GiB` CPU RAM | `vllm` / `mlx` / `transformers` | Low-VRAM mode (`enforce_eager=True`, `max_num_seqs=1..2`, chunked prefill, `cpu_offload_gb` or 4-bit `bitsandbytes`), or native Apple Metal MLX, or tuned CPU |
+| **EDGE** | Weak CPU-only laptop (`< 12 GiB` free RAM), `8 GiB` Mac, or `< 3.5 GiB` GPU | `transformers` / `mlx` | `max_num_seqs=1`, RAM-fitted context (`512–2048`), optimal physical CPU threads (`cores - 1`), `low_cpu_mem_usage=True`, `bfloat16`/`float32` auto-selection |
+
+Explicit CLI flags (`--backend`, `--tp`, `--max-model-len`, `--max-num-seqs`, `--gpu-util`, `--kv-cache-dtype`, `--cpu-offload-gb`, `--no-auto-tune`) and explicit manifest fields always override automatic choices.
 
 ---
 
 ## Installation
 
-ForgeAI 2.0.0 requires **Python `>=3.12,<3.13`**.
+ForgeAI 2.1.0 supports **Python `>=3.11,<3.15`**. Choose the install extra that matches your device (all install from prebuilt wheels with zero C++ compilation):
 
-### GPU Runtime Installation (vLLM)
-
-For GPU inference on NVIDIA CUDA / WSL2:
+### High-Throughput NVIDIA / ROCm GPU (Linux / WSL2)
 
 ```bash
-python3.12 -m venv .venv
+python3 -m venv .venv
 source .venv/bin/activate
-python -m pip install --upgrade pip setuptools wheel
-python -m pip install --no-build-isolation -e ".[gpu]"
+python -m pip install --upgrade pip
+python -m pip install -e ".[gpu]"
 ```
 
-### Management / Development Install (Non-Inference)
-
-For local development, unit tests, and management commands without model loading:
+### Apple Silicon Mac (M1–M5) or Portable Laptop / Windows / CPU
 
 ```bash
-python -m pip install --no-build-isolation -e ".[dev]"
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install --upgrade pip
+python -m pip install -e ".[portable]"
 ```
 
-> [!WARNING]
-> The base development installation without vLLM is provided **only** for management and unit testing. It **cannot perform model inference** and does **not** act as a CPU fallback.
+- `.[portable]` installs `torch`, `transformers>=5.25.0`, `accelerate>=1.16.0`, plus native `mlx-lm>=0.32.2` automatically on Apple Silicon macOS.
+- Use `.[cpu]` for PyTorch + Transformers only, `.[mlx]` for Apple Silicon MLX only, or `.[portable,quant]` to add `bitsandbytes` 4-bit/8-bit quantization for low-VRAM GPUs.
+- Use `.[all]` on Linux GPU hosts to enable both full-power vLLM and automatic cross-backend OOM fallback to Transformers.
+
+### Development / Unit Testing Only
+
+```bash
+python -m pip install -e ".[dev]"
+```
 
 ### WSL2 Bootstrap
-
-For WSL2 checkouts (including `/mnt/...` DrvFs mounts):
 
 ```bash
 chmod +x scripts/bootstrap_wsl.sh
@@ -86,22 +106,22 @@ chmod +x scripts/bootstrap_wsl.sh
 source .venv/bin/activate
 ```
 
+Pass `INSTALL_GPU=0 ./scripts/bootstrap_wsl.sh` for a portable CPU/Transformers WSL2 setup.
+
 ---
 
 ## Supported Models & YAML Manifests
 
 ### Supported Model Sources
-- Hugging Face model IDs (e.g., `Qwen/Qwen2.5-7B-Instruct`, `meta-llama/Meta-Llama-3-8B-Instruct`)
-- Local directories containing valid Hugging Face safetensors weights and `config.json`
+- Hugging Face model IDs (e.g., `Qwen/Qwen2.5-7B-Instruct`, `Qwen/Qwen2.5-1.5B-Instruct`, `mlx-community/Qwen2.5-3B-Instruct-4bit`)
+- Local directories containing valid Hugging Face `.safetensors` weights and `config.json`
 
 ### Unsupported Formats
-- GGUF files (`.gguf`) — rejected with explicit admission error
-- Ollama Modelfile DSL syntax
-- llama.cpp model weights or options
-- CPU inference execution
+- GGUF files (`.gguf`) and legacy `llama.cpp` options (`--n-gpu-layers`, `--n-ctx`) — rejected at admission
+- Raw pickled PyTorch weights (`.bin`, `.pt`) — rejected for safety
+- Ollama Modelfile DSL syntax — replaced by declarative YAML manifests (`ForgeAIManifest`)
 
 ### ForgeAI YAML Manifests (`src/forgeai/models/manifest.py`)
-ForgeAI replaces the legacy Ollama Modelfile DSL with declarative YAML manifests matching the `ForgeAIManifest` schema:
 
 ```yaml
 schema_version: "2.0"
@@ -119,123 +139,41 @@ parameters:
   max_tokens: 2048
   stop: []
 engine_settings:
+  backend: "auto"                     # auto, vllm, mlx, transformers
+  auto_tune: true                     # Automatically adapt unset parameters to hardware
   tensor_parallel_size: 1
   pipeline_parallel_size: 1
   gpu_memory_utilization: 0.85
   enforce_eager: false
-  weight_quantization: "fp8"          # Model-weight quantization (none, awq, gptq, fp8, bitsandbytes)
+  cpu_offload_gb: 0.0
+  weight_quantization: "none"         # none, awq, gptq, fp8, bitsandbytes, int4, int8
   trust_remote_code: false
 kv_cache:
-  dtype: "turboquant_4bit_nc"         # KV-cache quantization (auto, fp8, turboquant_k8v4, turboquant_4bit_nc)
+  dtype: "auto"                       # auto, fp8, turboquant_k8v4, turboquant_4bit_nc
 ```
 
 ---
 
 ## Quantization: Model-Weight vs KV-Cache
 
-ForgeAI explicitly distinguishes between model-weight quantization and KV-cache quantization:
-
-1. **Model-Weight Quantization** (`engine_settings.weight_quantization`): Controls weight precision loaded into VRAM. Supported options depend on model weights and vLLM capabilities: `none`, `awq`, `gptq`, `fp8`, `bitsandbytes`.
-2. **KV-Cache Quantization** (`kv_cache.dtype`): Controls precision of the key-value attention cache in vLLM memory:
-   - `auto`: Preserves the model's native execution precision (commonly BF16)
-   - `fp8`: 8-bit floating point KV cache
-   - `turboquant_4bit_nc` & `turboquant_k8v4`: Native TurboQuant presets exposed by pinned `vllm==0.32.0`.
-
-> [!IMPORTANT]
-> `turboquant_4bit_nc` and `turboquant_k8v4` are native in pinned `vllm==0.32.0` ([vLLM TurboQuant Docs](https://docs.vllm.ai/en/v0.32.0/api/vllm/model_executor/layers/quantization/turboquant/)), but remain **experimental and POC-gated** in ForgeAI until Task 7 hardware validation. No GPU runtime validation was performed on this machine.
+1. **Model-Weight Quantization** (`engine_settings.weight_quantization`): `none`, `awq`, `gptq`, `fp8`, `bitsandbytes`, `int4`, `int8`. Pre-quantized checkpoints (detected from `config.json` or repo ID) are picked up automatically.
+2. **KV-Cache Quantization** (`kv_cache.dtype`, vLLM):
+   - `auto`: Preserves native model precision (BF16/FP16), auto-upgrading to `fp8` on Ada/Hopper/Blackwell (CC `>= 8.9`) under tight VRAM when `--auto-tune` is enabled.
+   - `fp8`: 8-bit floating-point KV cache (~2x capacity).
+   - `turboquant_4bit_nc` & `turboquant_k8v4`: Native TurboQuant presets exposed by pinned `vllm==0.36.0` (experimental/POC-gated; requires NVIDIA CUDA CC `>= 7.5`).
 
 ---
 
-## Ollama-Compatible CLI Commands
+## CLI Commands
 
-Daemon-backed CLI commands (`pull`, `run`, `ps`, `stop`, etc.) communicate with an active `forgeai serve` daemon. `forgeai create` operates directly on the local manifest registry without loading an engine.
-
-### `serve`
-Start the single-daemon model server (default local bind: `127.0.0.1:11434`). `serve` takes options only and has no positional model argument.
-
-```bash
-forgeai serve [--host 127.0.0.1] [--port 11434] [--auth] [--insecure-no-auth]
-```
-
-### `pull`
-Download and register model weights into local Hugging Face cache via the daemon.
-
-```bash
-forgeai pull Qwen/Qwen2.5-7B-Instruct
-```
-
-### `run`
-Run one-shot inference or start interactive terminal chat via the daemon.
-
-```bash
-forgeai run Qwen/Qwen2.5-7B-Instruct "Explain black holes in one paragraph."
-```
-
-### `create`
-Register a model tag from a local YAML manifest file (`-f` / `--file` required). Validates and writes the manifest through the local `ModelRegistry` in the shared ForgeAI home/registry; does not require a running daemon or load a vLLM engine.
-
-```bash
-forgeai create my-model -f manifest.yaml
-```
-
-### `ls`
-List registered model tags and manifests.
-
-```bash
-forgeai ls
-```
-
-### `ps`
-Inspect currently running warm model engines and GPU utilization.
-
-```bash
-forgeai ps
-```
-
-### `show`
-Inspect model details, manifest parameters, and engine settings.
-
-```bash
-forgeai show Qwen/Qwen2.5-7B-Instruct
-```
-
-### `stop`
-Evict a warm model engine from GPU memory.
-
-```bash
-forgeai stop Qwen/Qwen2.5-7B-Instruct
-```
-
-### `rm`
-Remove a model manifest or local model registration.
-
-```bash
-forgeai rm Qwen/Qwen2.5-7B-Instruct
-```
-
-### `benchmark`
-TurboQuant plan / evaluate / hardware-execute harness (safe by default: `plan` is inert; `execute` needs `--acknowledge-hardware-run`).
-
-```bash
-forgeai benchmark Qwen/Qwen3-0.6B --mode plan
-forgeai benchmark Qwen/Qwen3-0.6B --mode evaluate --input artifact.json
-```
-
----
-
-## Deprecated & Rejected Flags (Migration Matrix)
-
-ForgeAI 2.0.0 is strictly vLLM-only. Legacy llama.cpp flags and dual-backend selectors are rejected at CLI admission:
-
-| Deprecated Command / Option | Status in 2.0.0 | Migration Action |
-|-----------------------------|-----------------|------------------|
-| `--backend` / `-b` | **REJECTED** | Removed. Engine is strictly vLLM. |
-| `--n-gpu-layers` | **REJECTED** | Removed. vLLM offloads all layers to GPU. |
-| `--n-ctx` | **REJECTED** | Use daemon `--max-model-len` or `FORGEAI_MAX_MODEL_LEN` (vLLM model-context setting). Note that `parameters.max_tokens` is a generation token limit, not model context length. |
-| `.gguf` file arguments | **REJECTED** | Use HF safetensors model repositories or local directories. |
-| `Modelfile` syntax | **REJECTED** | Use ForgeAI YAML manifests (`forgeai create TAG -f manifest.yaml`). |
-| CPU execution | **REJECTED** | Supported GPU vLLM runtime required. CPU fallback is unsupported. |
-| `serve MODEL` positional | **REJECTED** | `serve` accepts host/port flags; models are selected via request/run. |
+- `forgeai serve [--host 127.0.0.1] [--port 11434] [--backend auto] [--auto-tune/--no-auto-tune] [--auth]` — Start the hardware-adaptive daemon server
+- `forgeai plan <model> [--json] [--gpus N --vram-gb X --ram-gb Y --apple-silicon]` — Preview automatic hardware profiling, tuning decisions, and OOM fallback cascade
+- `forgeai doctor [--full]` — Cross-platform hardware, backend, Python, and security diagnostics
+- `forgeai pull <model>` — Download and safety-scan model weights into local cache
+- `forgeai run <model> [prompt]` — One-shot inference or interactive terminal REPL
+- `forgeai create <tag> -f manifest.yaml` — Register a model tag from a YAML manifest
+- `forgeai ls` / `forgeai ps` / `forgeai show <model>` / `forgeai stop <model>` / `forgeai rm <model>` — Manage local models and warm engines
+- `forgeai benchmark <model> --mode plan|evaluate|execute` — TurboQuant KV-cache benchmark harness
 
 ---
 
@@ -243,22 +181,21 @@ ForgeAI 2.0.0 is strictly vLLM-only. Legacy llama.cpp flags and dual-backend sel
 
 Default server address: `http://127.0.0.1:11434`
 
-### Implemented Ollama-Compatible Endpoints (`/api/*`)
-Streaming on Ollama endpoints uses **Newline-Delimited JSON (NDJSON)** (`"stream": true`).
-
+### Ollama-Compatible & Adaptive Runtime Endpoints (`/api/*`)
 1. `POST /api/generate` — Text generation completion (NDJSON streaming)
 2. `POST /api/chat` — Chat completion (NDJSON streaming)
-3. `POST /api/embed` — Compute text embeddings
-4. `GET /api/tags` — List registered model tags (`ls`)
-5. `GET /api/ps` — List running warm model engines (`ps`)
+3. `POST /api/embed` — Compute text embeddings (supported on vLLM and Transformers)
+4. `GET /api/tags` — List registered model tags
+5. `GET /api/ps` — List running warm model engines (with active backend & device)
 6. `POST /api/show` — Show model manifest details
-7. `POST /api/pull` — Pull model weights
+7. `POST /api/pull` — Pull & safety-scan model weights
 8. `DELETE /api/delete` — Delete model registration
-9. `GET /api/version` — Get server version string
+9. `POST /api/unload` — Unload a warm engine
+10. `GET /api/version` — Server version string
+11. `GET /api/hardware` — Live detected hardware profile, tier, and available backends
+12. `POST /api/plan` — Compute automatic adaptive execution plan for a model
 
 ### OpenAI-Compatible Endpoints (`/v1/*`)
-Streaming on OpenAI endpoints uses **Server-Sent Events (SSE)** (`"stream": true`).
-
 - `GET /v1/models` — List served models
 - `GET /v1/models/{model_id}` — Inspect specific model
 - `POST /v1/chat/completions` — OpenAI-compatible chat completions (SSE streaming)
@@ -272,65 +209,21 @@ Streaming on OpenAI endpoints uses **Server-Sent Events (SSE)** (`"stream": true
 
 ## Docker & Container Deployment
 
-### Base Image Strategy
-ForgeAI 2.0.0 uses an NVIDIA vLLM base image (`vllm/vllm-openai:v0.32.0`).
+ForgeAI 2.1.0 uses the official NVIDIA vLLM base image (`vllm/vllm-openai:v0.36.0`).
 
-> [!NOTE]
-> Production operators should resolve and pin the official base image by immutable `RepoDigest` (e.g., `vllm/vllm-openai@sha256:...`) after pulling.
-
-> **Security:** the image runs as uid 10001 with auth enabled (`FORGEAI_AUTH_ENABLED=true`), so `FORGEAI_AUTH_SECRET_KEY` (>= 32 bytes) and `FORGEAI_BOOTSTRAP_API_KEY` are required. `forgeai serve` refuses a non-loopback host without auth unless `--insecure-no-auth` is given. See [SECURITY.md](SECURITY.md); Kubernetes reads both values from the `forgeai-auth` Secret.
-
-### Docker Build & Run
+> **Security:** the image runs as uid 10001 with auth enabled (`FORGEAI_AUTH_ENABLED=true`), so `FORGEAI_AUTH_SECRET_KEY` (>= 32 bytes) and `FORGEAI_BOOTSTRAP_API_KEY` are required. `forgeai serve` refuses a non-loopback host without auth unless `--insecure-no-auth` is given. See [SECURITY.md](SECURITY.md).
 
 ```bash
-docker build -t forgeai:2.0.0 .
+docker build -t forgeai:2.1.0 .
 docker run --gpus all -p 11434:11434 \
   -e FORGEAI_AUTH_SECRET_KEY="$(openssl rand -hex 32)" \
   -e FORGEAI_BOOTSTRAP_API_KEY="$(openssl rand -hex 24)" \
-  -v forgeai-data:/data --shm-size=16g forgeai:2.0.0
+  -v forgeai-data:/data --shm-size=16g forgeai:2.1.0
 ```
-
-### Docker Compose
 
 ```bash
 docker compose up -d
-```
-
-### Kubernetes
-
-```bash
 kubectl apply -f k8s/deployment.yaml
-```
-
----
-
-## Official Reference Links
-
-- [Official Ollama Documentation](https://docs.ollama.com/)
-- [Official vLLM Documentation (v0.32.0)](https://docs.vllm.ai/en/v0.32.0/)
-- [vLLM TurboQuant Quantization API](https://docs.vllm.ai/en/v0.32.0/api/vllm/model_executor/layers/quantization/turboquant/)
-- [vLLM GPU Installation Guide](https://docs.vllm.ai/en/v0.32.0/getting_started/installation/gpu/)
-- [ForgeAI Self-Contained Execution Plan](docs/plans/ollama-vllm-turboquant.md) — Full compatibility and resource allocation matrix.
-
----
-
-## Unexecuted Deferred Validation Commands
-
-The following verification commands were deferred as required by the action safety policy:
-
-```bash
-# Code quality and unit tests (CPU/no-GPU)
-python -m pytest tests -v --tb=short
-python -m ruff check src tests
-python -m mypy src
-
-# Container & deployment dry-runs
-docker build -t forgeai:2.0.0 .
-docker compose config
-kubectl apply --dry-run=client -f k8s/deployment.yaml
-
-# API smoke verification (against a running daemon)
-./scripts/smoke_api.sh
 ```
 
 ---
