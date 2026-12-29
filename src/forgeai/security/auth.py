@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import secrets
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -97,10 +98,16 @@ class AuthManager:
         self.token_expire_minutes = token_expire_minutes
         self._api_keys: dict[str, APIKey] = {}
         self._keys_by_hash: dict[str, APIKey] = {}
+        self._key_salt: bytes = secrets.token_bytes(32)
 
-    @staticmethod
-    def _hash_key(raw_key: str) -> str:
-        return hashlib.sha256(raw_key.encode()).hexdigest()
+    def _hash_key(self, raw_key: str) -> str:
+        """Derive a salted PBKDF2-HMAC-SHA256 digest for API key storage/lookup."""
+        return hashlib.pbkdf2_hmac(
+            "sha256",
+            raw_key.encode("utf-8"),
+            self._key_salt,
+            100_000,
+        ).hex()
 
     @staticmethod
     def permissions_for_role(role: Role) -> set[str]:
@@ -134,10 +141,13 @@ class AuthManager:
         return raw_key, api_key
 
     def validate_api_key(self, raw_key: str) -> APIKey | None:
-        """Validate a raw API key and return its info."""
+        """Validate a raw API key using constant-time digest comparison and return its info."""
 
-        api_key = self._keys_by_hash.get(self._hash_key(raw_key))
-        if api_key is None or not api_key.is_active:
+        candidate_hash = self._hash_key(raw_key)
+        api_key = self._keys_by_hash.get(candidate_hash)
+        if api_key is None or not hmac.compare_digest(api_key.key_hash, candidate_hash):
+            return None
+        if not api_key.is_active:
             return None
         if api_key.expires_at:
             try:

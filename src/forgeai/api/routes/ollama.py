@@ -31,8 +31,10 @@ from forgeai.core.backends.base import StreamStats, abort_request, iter_stream
 from forgeai.core.engine import is_oom_exception
 from forgeai.models.loader import SecureCacheManager, SecurityBlockError
 from forgeai.models.manifest import ForgeAIManifest, validate_repo_id_string
+from forgeai.monitoring.logging import get_logger
 
 router = APIRouter()
+logger = get_logger(__name__)
 
 
 def _iso_now() -> str:
@@ -100,9 +102,12 @@ def _ndjson_stream_response(
 
     async def _on_error(err: Exception) -> list[str]:
         if is_oom_exception(err):
+            logger.error("stream_oom_error", error=str(err))
             with suppress(Exception):
                 await runtime.engine_manager.mark_engine_failed(key, str(err))
-        return [json.dumps({"error": str(err)}) + "\n"]
+            return [json.dumps({"error": "Inference failed due to out-of-memory error."}) + "\n"]
+        logger.error("stream_inference_error", error=str(err))
+        return [json.dumps({"error": "Inference stream failed."}) + "\n"]
 
     return guarded_stream_response(
         _events(),
@@ -125,7 +130,8 @@ def _model_error(model: str, err: Exception) -> JSONResponse:
     """Map lease/resolution errors: unknown model -> 404, malformed tag -> 400."""
     if isinstance(err, KeyError):
         return JSONResponse(status_code=404, content={"error": f"model '{model}' not found"})
-    return JSONResponse(status_code=400, content={"error": str(err)})
+    logger.warning("invalid_model_request", model=model, error=str(err))
+    return JSONResponse(status_code=400, content={"error": "Invalid model name or tag."})
 
 
 def _count_tokens(engine: Any, texts: list[str]) -> int:
@@ -166,7 +172,11 @@ async def unload(request: Request, body: OllamaUnloadRequest) -> Response:
     try:
         model = body.model_name
     except ValueError as err:
-        return JSONResponse(status_code=400, content={"error": str(err)})
+        logger.warning("invalid_unload_request", error=str(err))
+        return JSONResponse(
+            status_code=400,
+            content={"error": "Model tag is required in 'model' or 'name' field."},
+        )
     was_loaded, error = await _unload_model(runtime, model)
     if error is not None:
         return error
@@ -488,14 +498,16 @@ async def embed(request: Request, body: OllamaEmbedRequest) -> Response:
         try:
             embeddings = await lease.engine.embed(input_texts)
         except NotImplementedError as err:
+            logger.warning("embed_unsupported", model=body.model, error=str(err))
             return JSONResponse(
                 status_code=501,
-                content={"error": f"Model '{body.model}' does not support embeddings/pooling: {err}"},
+                content={"error": f"Model '{body.model}' does not support embeddings/pooling."},
             )
         except Exception as err:
+            logger.error("embed_failed", model=body.model, error=str(err))
             return JSONResponse(
                 status_code=500,
-                content={"error": f"Embedding generation failed: {err}"},
+                content={"error": "Embedding generation failed."},
             )
 
         total_duration_ns = int((time.perf_counter() - acquire_start) * 1e9)
@@ -691,7 +703,11 @@ async def pull_model(request: Request, body: OllamaPullRequest) -> Response:
 
         validate_repo_id_string(repo_id)
     except ValueError as err:
-        return JSONResponse(status_code=400, content={"error": str(err)})
+        logger.warning("invalid_pull_model", error=str(err))
+        return JSONResponse(
+            status_code=400,
+            content={"error": "Invalid HuggingFace repository ID or model tag."},
+        )
 
     # Save existing manifest if present to preserve atomic state on registration failure
     existing_manifest = None
@@ -734,7 +750,13 @@ async def pull_model(request: Request, body: OllamaPullRequest) -> Response:
             try:
                 await _download_and_scan()
             except Exception as err:
-                yield json.dumps({"error": f"Pull failed: {err}"}) + "\n"
+                logger.error("pull_download_failed", repo_id=repo_id, error=str(err))
+                msg = (
+                    "Pull failed: SECURITY BLOCK — model blocked by safety scan."
+                    if isinstance(err, SecurityBlockError)
+                    else "Pull failed: unable to download model snapshot."
+                )
+                yield json.dumps({"error": msg}) + "\n"
                 return
 
             yield json.dumps({"status": "writing manifest"}) + "\n"
@@ -749,6 +771,7 @@ async def pull_model(request: Request, body: OllamaPullRequest) -> Response:
                 )
                 yield json.dumps({"status": "success", "digest": record.ref.digest}) + "\n"
             except Exception as err:
+                logger.error("pull_manifest_registration_failed", tag=public_tag, error=str(err))
                 if existing_manifest is not None:
                     with suppress(Exception):
                         await asyncio.to_thread(
@@ -756,7 +779,7 @@ async def pull_model(request: Request, body: OllamaPullRequest) -> Response:
                             existing_manifest,
                             cache_manager=runtime.cache_manager,
                         )
-                yield json.dumps({"error": f"Manifest registration failed: {err}"}) + "\n"
+                yield json.dumps({"error": "Manifest registration failed."}) + "\n"
 
         return StreamingResponse(_stream_pull(), media_type="application/x-ndjson")
 
@@ -770,6 +793,7 @@ async def pull_model(request: Request, body: OllamaPullRequest) -> Response:
         )
         return JSONResponse(content={"status": "success", "digest": record.ref.digest})
     except Exception as err:
+        logger.error("pull_failed", repo_id=repo_id, error=str(err))
         if existing_manifest is not None:
             with suppress(Exception):
                 await asyncio.to_thread(
@@ -777,8 +801,12 @@ async def pull_model(request: Request, body: OllamaPullRequest) -> Response:
                     existing_manifest,
                     cache_manager=runtime.cache_manager,
                 )
-        status = 403 if isinstance(err, SecurityBlockError) else 500
-        return JSONResponse(status_code=status, content={"error": f"Pull failed: {err}"})
+        if isinstance(err, SecurityBlockError):
+            return JSONResponse(
+                status_code=403,
+                content={"error": "Pull failed: SECURITY BLOCK — model blocked by safety scan."},
+            )
+        return JSONResponse(status_code=500, content={"error": "Pull failed."})
 
 
 @router.delete("/delete")
@@ -836,7 +864,11 @@ async def plan_model(request: Request, body: AdaptivePlanRequest) -> Response:
     try:
         reject_gguf(body.model)
     except ValueError as err:
-        return JSONResponse(status_code=400, content={"error": str(err)})
+        logger.warning("plan_gguf_rejected", error=str(err))
+        return JSONResponse(
+            status_code=400,
+            content={"error": "GGUF model format is unsupported. Use a HuggingFace repo ID or safetensors directory."},
+        )
 
     runtime = getattr(request.app.state, "runtime_adapter", None)
     if runtime is not None and hasattr(runtime, "get_hardware_profile"):
@@ -854,7 +886,8 @@ async def plan_model(request: Request, body: AdaptivePlanRequest) -> Response:
             auto_tune=body.auto_tune,
         )
     except ValueError as err:
-        return JSONResponse(status_code=400, content={"error": str(err)})
+        logger.warning("plan_invalid_parameters", error=str(err))
+        return JSONResponse(status_code=400, content={"error": "Invalid plan parameters."})
 
     return JSONResponse(
         content={
