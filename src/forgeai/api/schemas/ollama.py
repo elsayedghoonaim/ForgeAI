@@ -162,3 +162,14 @@ class OllamaDeleteRequest(BaseModel):
         if not res.strip():
             raise ValueError("Model tag is required in 'model' or 'name' field.")
         return res.strip()
+
+
+class AdaptivePlanRequest(BaseModel):
+    """Request schema for POST /api/plan."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    model: str = Field(..., min_length=1, description="Model tag, HuggingFace repo ID, or local path")
+    backend: str = Field(default="auto", description="Optional backend override (auto, vllm, mlx, transformers)")
+    device: str = Field(default="auto", description="Optional device override (auto, cuda, rocm, mps, cpu)")
+    auto_tune: bool = Field(default=True, description="Enable automatic hardware tuning")

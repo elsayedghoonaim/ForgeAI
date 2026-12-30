@@ -19,10 +19,13 @@ console = Console()
 
 # Current security baseline. Older releases have known vulnerabilities that are
 # relevant to long-running, multi-user inference services.
-MIN_VLLM_VERSION = "0.32.0"
+MIN_VLLM_VERSION = "0.36.0"
 
 # Exact pinned vLLM version for runtime engine enforcement.
-REQUIRED_VLLM_VERSION = "0.32.0"
+REQUIRED_VLLM_VERSION = "0.36.0"
+
+# Minimum safe Hugging Face Transformers version (fixes CVE-2026-145808).
+MIN_TRANSFORMERS_VERSION = "5.25.0"
 
 
 def _parse_version(version_str: str) -> Version:
@@ -147,8 +150,60 @@ def check_vllm_version(
         return True
 
     except ImportError:
-        # vLLM not installed — allow development mode
+        # vLLM not installed — allow development or portable backend mode
         return True
+
+
+def check_transformers_version(
+    min_version: str = MIN_TRANSFORMERS_VERSION,
+    *,
+    transformers_module: Any = None,
+    announce_success: bool = True,
+) -> bool:
+    """
+    Check that the installed ``transformers`` package meets the security baseline.
+
+    Raises RuntimeError if ``transformers`` is installed below ``min_version``
+    (e.g., vulnerable to CVE-2026-145808) or if its version cannot be parsed.
+    Returns True when ``transformers`` is not installed.
+    """
+    if transformers_module is False:
+        return True
+
+    if transformers_module is None:
+        try:
+            import transformers as _tf
+
+            transformers_module = _tf
+        except ImportError:
+            return True
+
+    installed = getattr(transformers_module, "__version__", None)
+    if installed is None:
+        raise RuntimeError(
+            f"Cannot determine transformers version. Minimum required: {min_version}"
+        )
+
+    try:
+        installed_ver = _parse_version(str(installed))
+        min_ver = _parse_version(min_version)
+    except InvalidVersion as ev:
+        raise RuntimeError(
+            f"Invalid transformers version string format: {installed!r}. Details: {ev}"
+        ) from ev
+
+    if installed_ver < min_ver:
+        raise RuntimeError(
+            f"SECURITY: transformers {installed} is below the safe minimum {min_version} "
+            f"(CVE-2026-145808).\n"
+            f"Upgrade with: pip install 'transformers>={min_version}'"
+        )
+
+    if announce_success:
+        console.print(
+            f"[green]✓[/green] transformers version check passed: {installed} >= {min_version}"
+        )
+    return True
 
 
 def sanitize_path(path: str | Path, allowed_base: str | Path | None = None) -> Path:
@@ -237,9 +292,15 @@ def validate_environment() -> dict[str, bool]:
 
     # Check vLLM version
     try:
-        results["vllm_version_safe"] = check_vllm_version()
+        results["vllm_version_safe"] = check_vllm_version(announce_success=False)
     except RuntimeError:
         results["vllm_version_safe"] = False
+
+    # Check transformers version
+    try:
+        results["transformers_version_safe"] = check_transformers_version(announce_success=False)
+    except RuntimeError:
+        results["transformers_version_safe"] = False
 
     # Check that cache directories are not world-writable
     cache_dir = os.environ.get(

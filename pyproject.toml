@@ -4,21 +4,24 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "forgeai"
-version = "2.0.0"
-description = "High-performance vLLM-powered local model runtime and server with Ollama and OpenAI API compatibility."
+version = "2.1.0"
+description = "Hardware-adaptive local model runtime and server (vLLM, MLX, Transformers) with Ollama and OpenAI API compatibility."
 readme = "README.md"
-license = {text = "Apache-2.0"}
-requires-python = ">=3.12,<3.13"
+license = "Apache-2.0"
+requires-python = ">=3.11,<3.15"
 authors = [
     {name = "ForgeAI Team"},
 ]
-keywords = ["vllm", "llm", "inference", "cli", "devtool", "gpu", "turboquant", "ollama"]
+keywords = ["vllm", "mlx", "transformers", "llm", "inference", "cli", "devtool", "gpu", "turboquant", "ollama", "adaptive"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
     "Intended Audience :: Science/Research",
     "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
 dependencies = [
@@ -41,8 +44,6 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-# Note: The base development install without vLLM is provided only for management and unit-test workflows.
-# It CANNOT perform model inference and is NOT a CPU fallback.
 dev = [
     "pytest>=8.0,<10",
     "pytest-cov>=5.0,<8",
@@ -50,13 +51,31 @@ dev = [
     "ruff>=0.16,<0.17",
     "mypy>=2.4,<2.5",
 ]
+# High-throughput CUDA/ROCm GPU runtime (pinned baseline with TurboQuant & CVE-2026-145808 fix).
 vllm = [
-    "vllm==0.32.0",
+    "vllm==0.36.0",
     "nvidia-ml-py>=12.0.0",
 ]
-# Aliases of the single `vllm` extra.
+# Portable adaptive PyTorch + Transformers backend (CPU, Apple MPS, Windows, weak/hybrid GPUs).
+# transformers>=5.25.0 fixes CVE-2026-145808; accelerate>=1.16.0 fixes CVE-2026-69112.
+transformers = [
+    "torch>=2.6.0",
+    "transformers>=5.25.0",
+    "accelerate>=1.16.0",
+]
+# Native Apple Silicon Metal acceleration (skipped automatically on non-macOS ARM64 hosts).
+mlx = [
+    'mlx-lm>=0.32.2; sys_platform == "darwin" and platform_machine == "arm64"',
+]
+# Optional 4-bit / 8-bit quantization for memory-constrained GPUs.
+quant = [
+    "bitsandbytes>=0.51.0",
+]
+# Ergonomic aliases across the hardware spectrum.
 gpu = ["forgeai[vllm]"]
-all = ["forgeai[vllm]"]
+cpu = ["forgeai[transformers]"]
+portable = ["forgeai[transformers]", "forgeai[mlx]"]
+all = ["forgeai[vllm]", "forgeai[transformers]", "forgeai[mlx]"]
 
 [project.scripts]
 forgeai = "forgeai.cli.main:app"
@@ -103,5 +122,20 @@ disallow_untyped_defs = false
 cache_dir = "/tmp/forgeai-mypy-cache"
 
 [[tool.mypy.overrides]]
-module = ["pynvml", "vllm", "vllm.*", "ray", "torch", "yaml"]
+module = [
+    "psutil",
+    "pynvml",
+    "vllm",
+    "vllm.*",
+    "ray",
+    "torch",
+    "transformers",
+    "accelerate",
+    "bitsandbytes",
+    "mlx",
+    "mlx.*",
+    "mlx_lm",
+    "mlx_lm.*",
+    "yaml",
+]
 ignore_missing_imports = true

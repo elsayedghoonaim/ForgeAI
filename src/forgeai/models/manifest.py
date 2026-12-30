@@ -109,14 +109,17 @@ class EngineSettings(BaseModel):
 
     model_config = ConfigDict(validate_assignment=True, extra="forbid")
 
+    backend: Literal["auto", "vllm", "mlx", "transformers"] = Field(default="auto")
     tensor_parallel_size: int = Field(default=1, ge=1)
     pipeline_parallel_size: int = Field(default=1, ge=1)
     gpu_memory_utilization: float = Field(default=0.85, ge=0.1, le=0.98)
     enforce_eager: bool = Field(default=False)
-    weight_quantization: Literal["none", "awq", "gptq", "fp8", "bitsandbytes"] = Field(
-        default="none"
-    )
+    weight_quantization: Literal[
+        "none", "awq", "gptq", "fp8", "bitsandbytes", "int4", "int8"
+    ] = Field(default="none")
     trust_remote_code: bool = Field(default=False)
+    cpu_offload_gb: float = Field(default=0.0, ge=0.0)
+    auto_tune: bool = Field(default=True)
 
 
 class KVCacheSettings(BaseModel):

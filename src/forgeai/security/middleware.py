@@ -34,7 +34,7 @@ def _required_permission(method: str, path: str) -> str:
         method == "POST" and path == "/v1/chat/completions"
     ):
         return "inference"
-    if path in ("/api/tags", "/api/show", "/api/ps", "/api/version") or (
+    if path in ("/api/tags", "/api/show", "/api/ps", "/api/version", "/api/hardware", "/api/plan") or (
         method == "GET" and path.startswith("/v1/models")
     ):
         return "models"

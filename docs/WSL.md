@@ -6,8 +6,8 @@ This project is designed for high-performance inference on Linux and WSL2 using 
 
 Use this guide when you want to:
 
-- create a working Python 3.12 `.venv` from WSL
-- install ForgeAI 2.0.0 with pinned `vllm==0.32.0` GPU extras
+- create a working Python 3.11–3.14 `.venv` from WSL (Python 3.12 recommended)
+- install ForgeAI 2.1.0 with pinned `vllm==0.36.0` GPU extras (or portable CPU/Transformers extras with `INSTALL_GPU=0`)
 - avoid editable-install failures on DrvFs mounts
 - verify CUDA and the local CLI
 - run the single-daemon server on port 11434 and smoke-test it
@@ -23,7 +23,7 @@ For GPU inference:
 - install the NVIDIA driver on Windows (it exposes CUDA to WSL2 automatically)
 - do not install Linux display drivers inside WSL2
 
-> **Note on ROCm:** ROCm packaging requires separate official vLLM wheels/images. ForgeAI TurboQuant is unavailable and deferred on ROCm; ROCm users must explicitly select a supported non-TurboQuant KV cache dtype (`auto` or `fp8`). The `auto` setting preserves the model dtype (commonly BF16). CPU inference is unsupported (no CPU fallback exists).
+> **Note on ROCm & CPU:** ROCm packaging requires separate official vLLM wheels/images; TurboQuant remains unavailable/deferred on ROCm (use `auto` or `fp8` KV cache). On machines without a CUDA GPU, ForgeAI automatically falls back to the portable `transformers` backend when installed (`pip install -e ".[cpu]"`).
 
 ## Bootstrap
 
@@ -36,19 +36,19 @@ source .venv/bin/activate
 ```
 
 What the script does:
-- requires Python 3.12
+- validates Python `>=3.11,<3.15` (preferring Python 3.12)
 - creates a virtual environment on the Linux filesystem if under `/mnt/...`
-- installs the project in editable mode with base dependencies and optional GPU extras (`vllm==0.32.0`)
+- installs the project in editable mode with base dependencies and optional GPU extras (`vllm==0.36.0`)
 
-## Development / Non-GPU Install
+## Portable / CPU-Only Install
 
-If you only want a lightweight management environment for unit tests and code inspection without model inference:
+If you want a lightweight portable environment without CUDA/vLLM:
 
 ```bash
 INSTALL_GPU=0 ./scripts/bootstrap_wsl.sh
 ```
 
-> **Warning:** Without `vllm==0.32.0`, model inference is **UNAVAILABLE**. CPU fallback is not supported.
+This installs `.[dev,cpu]` so ForgeAI automatically runs via the adaptive PyTorch `transformers` backend.
 
 ## Manual Install
 
@@ -185,4 +185,4 @@ API_KEY=replace-with-a-long-random-value ./scripts/smoke_api.sh
 - **Multiprocessing**: vLLM may use the `spawn` start method on WSL2 for correctness.
 - **Warm-Engine Reuse & Eviction**: The daemon reuses warm vLLM engine instances in memory; eviction occurs based on `keep_alive` idle timers or model limits.
 - **Single Process**: `serve` runs a single daemon process on port 11434 without positional model arguments (`serve` has no positional model parameter). `--workers` must remain `1`.
-- **GGUF & CPU Rejection**: GGUF formats, llama.cpp, and CPU inference are unsupported. Passing `.gguf` files triggers immediate admission rejection.
+- **GGUF Rejection**: GGUF formats and legacy `llama.cpp` flags remain unsupported (safetensors-only security baseline). Passing `.gguf` files triggers immediate admission rejection.

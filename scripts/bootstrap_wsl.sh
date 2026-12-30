@@ -7,7 +7,7 @@ INSTALL_GPU="${INSTALL_GPU:-1}"
 PROJECT_ROOT="$(pwd -P)"
 
 if [[ -z "${PYTHON_BIN}" ]]; then
-  for candidate in python3.12 python3; do
+  for candidate in python3.12 python3.13 python3.11 python3; do
     if command -v "${candidate}" >/dev/null 2>&1; then
       PYTHON_BIN="${candidate}"
       break
@@ -16,13 +16,14 @@ if [[ -z "${PYTHON_BIN}" ]]; then
 fi
 
 if [[ -z "${PYTHON_BIN}" ]] || ! command -v "${PYTHON_BIN}" >/dev/null 2>&1; then
-  echo "Python 3.12 not found. Set PYTHON_BIN to a valid Python 3.12 interpreter." >&2
+  echo "Python 3.11-3.14 not found. Set PYTHON_BIN to a valid Python interpreter." >&2
   exit 1
 fi
 
+py_ok="$("${PYTHON_BIN}" -c 'import sys; print(1 if (3, 11) <= sys.version_info[:2] < (3, 15) else 0)')"
 py_ver="$("${PYTHON_BIN}" -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')"
-if [[ "${py_ver}" != "3.12" ]]; then
-  echo "ForgeAI 2.0.0 requires Python 3.12, found Python ${py_ver} at ${PYTHON_BIN}." >&2
+if [[ "${py_ok}" != "1" ]]; then
+  echo "ForgeAI requires Python >=3.11,<3.15, found Python ${py_ver} at ${PYTHON_BIN}." >&2
   exit 1
 fi
 
@@ -59,12 +60,10 @@ if [[ "${INSTALL_GPU}" == "1" ]]; then
   python -m pip install --no-build-isolation -e ".[dev,gpu]"
 else
   echo "============================================================"
-  echo "NOTE: INSTALL_GPU=0 selected. Installing base dev environment."
-  echo "Base installation is for management/unit-test workflows only."
-  echo "Model inference is UNAVAILABLE without vLLM GPU dependencies."
-  echo "CPU inference is unsupported (no CPU fallback exists)."
+  echo "NOTE: INSTALL_GPU=0 selected. Installing portable CPU/Transformers runtime."
+  echo "ForgeAI will automatically adapt to CPU / low-memory hardware."
   echo "============================================================"
-  python -m pip install --no-build-isolation -e ".[dev]"
+  python -m pip install --no-build-isolation -e ".[dev,cpu]"
 fi
 
 echo

@@ -36,20 +36,23 @@ jobs:
         run: python -m pip check
 
       - name: Run pip-audit
-        # Every vLLM release up to and including 0.34.0 still requires
-        # setuptools<81, so the runtime environment cannot take these fixes:
-        #   - PYSEC-2026-3447 (alias GHSA-h35f-9h28-mq5c), fixed in 83.0.0:
-        #     MANIFEST.in matching when building sdists on macOS.
-        #   - GHSA-xmj3-9gf7-h52w, fixed in 84.1.0: path traversal in the
-        #     legacy Wheel.install_as_egg() path on Windows.
-        # Neither code path is used by ForgeAI at runtime (Linux, wheels are
-        # installed by pip, not setuptools). ForgeAI's isolated build backend
-        # is separately pinned to patched setuptools>=84.1.0. Remove these
-        # exceptions once vLLM permits setuptools>=84.1 at runtime.
+        # Documented upstream-unfixed transitive exceptions in the vLLM runtime:
+        #   - PYSEC-2026-3447 (alias GHSA-h35f-9h28-mq5c) & GHSA-xmj3-9gf7-h52w:
+        #     vLLM 0.36.0 still requires setuptools<81.0.0, preventing installation
+        #     of setuptools>=84.1.0 at runtime. Neither affected path (macOS sdist
+        #     MANIFEST.in matching, Windows legacy Wheel.install_as_egg) is used by
+        #     ForgeAI at runtime, and ForgeAI's isolated build backend is separately
+        #     pinned to setuptools>=84.1.0.
+        #   - CVE-2026-137940 (alias GHSA-rr9w-vmjp-9cg9): Pillow 13.0.0 (latest
+        #     upstream release; no fix version published yet, pulled transitively by
+        #     vLLM>=0.34) has an INT32_MIN / -1 SIGFPE in PIL.ImageMath. ForgeAI
+        #     never imports or invokes PIL.ImageMath.
+        # Remove each exception as soon as upstream publishes a compatible fix.
         run: >-
           pip-audit --strict --desc
           --ignore-vuln PYSEC-2026-3447
           --ignore-vuln GHSA-xmj3-9gf7-h52w
+          --ignore-vuln CVE-2026-137940
 
   trivy:
     name: Trivy Filesystem and Config Scan

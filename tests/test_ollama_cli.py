@@ -611,7 +611,7 @@ class OllamaServePullRunCommandsTests(unittest.TestCase):
     def test_serve_legacy_option_rejection(self) -> None:
         for bad_args in [
             ["serve", "gemma-2-9b-it"],
-            ["serve", "--backend", "vllm"],
+            ["serve", "--backend", "llama_cpp"],
             ["serve", "--n-gpu-layers", "10"],
             ["serve", "--n-ctx", "2048"],
             ["serve", "--auto-optimize"],

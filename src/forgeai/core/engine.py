@@ -22,7 +22,7 @@ from rich.console import Console
 
 from forgeai.core.backends.base import BaseBackend, GenerationResult, StreamStats
 from forgeai.core.backends.base import EngineStatus as LegacyEngineStatus
-from forgeai.core.config import DevToolSettings, QuantizationType
+from forgeai.core.config import BackendType, DevToolSettings, QuantizationType
 
 console = Console()
 logger = logging.getLogger(__name__)
@@ -105,7 +105,7 @@ class EngineState(str, Enum):
 
 @dataclass(frozen=True)
 class EngineKey:
-    """Immutable identity key for a vLLM engine instance."""
+    """Immutable identity key for a managed inference engine instance."""
 
     repo_id: str
     snapshot_hash: str = ""
@@ -124,6 +124,12 @@ class EngineKey:
     enforce_eager: bool = False
     trust_remote_code: bool = False
     device_runtime_id: str = "cuda:0"
+    backend: str = "auto"
+    cpu_offload_gb: float = 0.0
+    enable_prefix_caching: bool | None = None
+    enable_chunked_prefill: bool | None = None
+    cpu_threads: int | None = None
+    auto_tune: bool = True
 
     def __post_init__(self) -> None:
         val = self.weight_quantization.lower().strip()
@@ -133,10 +139,21 @@ class EngineKey:
                 f"Invalid weight_quantization '{self.weight_quantization}'. "
                 f"Must be one of {sorted(allowed)}."
             )
+        bval = self.backend.lower().strip()
+        allowed_backends = {e.value for e in BackendType}
+        if bval not in allowed_backends:
+            raise ValueError(
+                f"Invalid backend '{self.backend}'. "
+                f"Must be one of {sorted(allowed_backends)}."
+            )
 
     def to_settings(self) -> DevToolSettings:
         """Convert engine key to DevToolSettings instance."""
         quant_enum = QuantizationType(self.weight_quantization.lower().strip())
+        backend_enum = BackendType(self.backend.lower().strip())
+        device = self.device_runtime_id.split(":", 1)[0].lower().strip()
+        if device not in ("auto", "cuda", "rocm", "mps", "cpu"):
+            device = "auto"
         return DevToolSettings(
             model_name=self.repo_id,
             model_path=self.repo_id if os.path.exists(self.repo_id) else None,
@@ -144,6 +161,9 @@ class EngineKey:
             revision=self.revision if self.revision else None,
             max_model_len=self.max_model_len,
             trust_remote_code=self.trust_remote_code,
+            backend=backend_enum,
+            device=device,
+            auto_tune=self.auto_tune,
             tensor_parallel_size=self.tensor_parallel_size,
             pipeline_parallel_size=self.pipeline_parallel_size,
             dtype=self.dtype,
@@ -152,6 +172,10 @@ class EngineKey:
             enforce_eager=self.enforce_eager,
             max_num_seqs=self.max_num_seqs,
             kv_cache_dtype=self.kv_cache_dtype,
+            cpu_offload_gb=self.cpu_offload_gb,
+            enable_prefix_caching=self.enable_prefix_caching,
+            enable_chunked_prefill=self.enable_chunked_prefill,
+            cpu_threads=self.cpu_threads,
         )
 
 
@@ -354,16 +378,87 @@ class EngineStatus:
 
 
 def is_oom_exception(exc: BaseException) -> bool:
-    """Recognize PyTorch/CUDA Out-Of-Memory failure shapes without importing torch eagerly."""
+    """Recognize CUDA / MPS / host Out-Of-Memory failure shapes without importing torch eagerly."""
     type_name = type(exc).__name__
-    if "OutOfMemory" in type_name or "OOM" in type_name:
+    if "OutOfMemory" in type_name or "OOM" in type_name or isinstance(exc, MemoryError):
         return True
     msg = str(exc).lower()
     return (
         "out of memory" in msg
         or "cuda error: out of memory" in msg
+        or "mps backend out of memory" in msg
+        or "insufficient free gpu memory" in msg
         or ("vram" in msg and "out of" in msg)
     )
+
+
+def _is_recoverable_load_error(exc: BaseException) -> bool:
+    """Return True when an engine cold-load failure can be retried via a fallback plan."""
+    if is_oom_exception(exc):
+        return True
+    if isinstance(exc, (NoCompatibleGPUError, ROCmDeferredError, TurboQuantHWCCError)):
+        return True
+    msg = str(exc).lower()
+    return (
+        "insufficient free gpu memory" in msg
+        or "kv cache" in msg and "memory" in msg
+        or "no available memory for the cache blocks" in msg
+        or "not enough memory" in msg
+        or "no nvidia driver" in msg
+        or "vllm is not installed" in msg
+        or "requires vllm" in msg
+    )
+
+
+def create_live_admission_estimator(
+    hardware_detector: Callable[[], Any] | None = None,
+) -> Callable[[EngineKey], bool]:
+    """Build a live memory-aware admission estimator covering GPU VRAM, Apple Metal, and host RAM."""
+    from forgeai.core.planner import inspect_model_spec
+    from forgeai.utils.hardware import detect_hardware
+    from forgeai.utils.memory_estimator import estimate_vram
+
+    def _estimate(key: EngineKey) -> bool:
+        hw = hardware_detector() if hardware_detector is not None else detect_hardware(refresh=True)
+        # If no discrete GPU or unified budget was detected and we are on a host with unknown
+        # free RAM, fail open so the planner / backend can handle execution cleanly.
+        if hw.effective_free_memory_mb <= 0:
+            return True
+
+        spec = inspect_model_spec(key.repo_id)
+        quant = key.weight_quantization.lower().strip()
+        precision = (
+            "int4"
+            if quant in ("awq", "gptq", "int4", "bitsandbytes")
+            else "int8"
+            if quant in ("fp8", "int8")
+            else "float16"
+        )
+        effective_avail_mb = hw.effective_free_memory_mb
+        if key.cpu_offload_gb > 0:
+            effective_avail_mb += key.cpu_offload_gb * 1024.0
+
+        est = estimate_vram(
+            param_count_billions=spec.param_count_billions,
+            precision=precision,
+            max_model_len=key.max_model_len,
+            num_layers=spec.num_layers,
+            num_kv_heads=spec.num_kv_heads,
+            head_dim=spec.head_dim,
+            tensor_parallel_size=max(1, key.tensor_parallel_size),
+            available_vram_mb=effective_avail_mb,
+            gpu_memory_utilization=0.95,
+            max_num_seqs=max(1, key.max_num_seqs),
+            kv_cache_dtype=key.kv_cache_dtype,
+        )
+        # When auto_tune is enabled, allow tight models to enter the OOM/fallback cascade
+        # as long as either GPU or host RAM can accommodate at least the base weights.
+        if key.auto_tune and not est.fits_in_vram:
+            total_host_and_gpu = hw.effective_free_memory_mb + hw.cpu.available_ram_mb
+            return est.model_params_mb <= total_host_and_gpu * 0.90
+        return est.fits_in_vram
+
+    return _estimate
 
 
 async def _call_offloop_safe(func: Callable[..., Any], *args: Any) -> Any:
@@ -853,12 +948,96 @@ class EngineManager:
                 return await res
             return res
 
-        from forgeai.core.backends.vllm_backend import VLLMBackend
+        from forgeai.core.backends.factory import create_backend
+        from forgeai.core.planner import AutoRuntimePlanner, ExecutionPlan
 
-        settings = key.to_settings()
-        backend = VLLMBackend(settings, streaming=True, quiet_startup=True)
-        await asyncio.to_thread(backend.initialize)
-        return backend
+        base_settings = key.to_settings()
+        candidates: list[tuple[DevToolSettings, str]] = [(base_settings, "primary")]
+
+        if key.auto_tune:
+            planner = AutoRuntimePlanner()
+            plan = planner.plan(
+                key.repo_id,
+                requested_backend=base_settings.backend,
+                requested_device=base_settings.device,
+                requested_tp=key.tensor_parallel_size if key.tensor_parallel_size > 1 else None,
+                requested_pp=key.pipeline_parallel_size,
+                requested_gpu_util=key.gpu_memory_utilization,
+                requested_max_model_len=key.max_model_len,
+                requested_max_num_seqs=key.max_num_seqs,
+                requested_kv_cache_dtype=key.kv_cache_dtype,
+                requested_weight_quantization=key.weight_quantization,
+                requested_enforce_eager=key.enforce_eager,
+                requested_dtype=key.dtype,
+                requested_cpu_offload_gb=key.cpu_offload_gb if key.cpu_offload_gb > 0 else None,
+                requested_cpu_threads=key.cpu_threads,
+                auto_tune=True,
+            )
+
+            def _plan_to_settings(p: ExecutionPlan) -> DevToolSettings:
+                return base_settings.model_copy(
+                    update={
+                        "backend": p.backend,
+                        "device": p.device,
+                        "tensor_parallel_size": p.tensor_parallel_size,
+                        "pipeline_parallel_size": p.pipeline_parallel_size,
+                        "gpu_memory_utilization": p.gpu_memory_utilization,
+                        "max_model_len": p.max_model_len,
+                        "max_num_seqs": p.max_num_seqs,
+                        "max_num_batched_tokens": p.max_num_batched_tokens,
+                        "dtype": p.dtype,
+                        "quantization": QuantizationType(p.weight_quantization),
+                        "kv_cache_dtype": p.kv_cache_dtype,
+                        "enforce_eager": p.enforce_eager,
+                        "enable_prefix_caching": p.enable_prefix_caching,
+                        "enable_chunked_prefill": p.enable_chunked_prefill,
+                        "cpu_offload_gb": p.cpu_offload_gb,
+                        "cpu_threads": p.cpu_threads,
+                    }
+                )
+
+            candidates = [(_plan_to_settings(plan), "primary")] + [
+                (_plan_to_settings(fb), "; ".join(fb.reasons) or f"fallback-{i}")
+                for i, fb in enumerate(plan.fallback_plans, start=1)
+            ]
+
+        last_exc: Exception | None = None
+        for idx, (candidate_settings, label) in enumerate(candidates):
+            backend = create_backend(candidate_settings, streaming=True, quiet_startup=True)
+            try:
+                await asyncio.to_thread(backend.initialize)
+                if idx > 0:
+                    logger.warning(
+                        "Engine %s recovered via automatic fallback (%s): backend=%s device=%s max_model_len=%s",
+                        key.repo_id,
+                        label,
+                        backend.backend_name,
+                        backend.active_device,
+                        candidate_settings.max_model_len,
+                    )
+                return backend
+            except Exception as exc:
+                last_exc = exc
+                await safe_async_cleanup(backend, self.cleanup_hook)
+                has_next = idx + 1 < len(candidates)
+                if has_next and _is_recoverable_load_error(exc):
+                    if is_oom_exception(exc):
+                        with contextlib.suppress(Exception):
+                            from forgeai.monitoring.metrics import record_oom_event
+
+                            record_oom_event()
+                    logger.warning(
+                        "Engine load attempt %d/%d failed for %s (%s); trying automatic fallback...",
+                        idx + 1,
+                        len(candidates),
+                        key.repo_id,
+                        exc,
+                    )
+                    continue
+                raise
+
+        assert last_exc is not None
+        raise last_exc
 
     async def release(self, key: EngineKey, keep_alive: Any = None) -> None:
         """Release an engine lease reference and schedule keep_alive TTL eviction."""

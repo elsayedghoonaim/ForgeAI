@@ -21,7 +21,7 @@ from rich.console import Console
 
 from forgeai.core.backends.base import BaseBackend, GenerationResult, StreamStats
 from forgeai.core.config import BackendType, DevToolSettings
-from forgeai.core.security import check_required_vllm_version
+from forgeai.core.security import REQUIRED_VLLM_VERSION, check_required_vllm_version
 from forgeai.utils.gpu import GPU_MEMORY_STARTUP_RESERVE_MB
 
 console = Console()
@@ -57,6 +57,18 @@ class VLLMBackend(BaseBackend):
         self._quiet_startup = quiet_startup
         self._engine: Any = None
         self._tokenizer: Any = None
+
+    @property
+    def backend_name(self) -> str:
+        return BackendType.VLLM.value
+
+    @property
+    def active_device(self) -> str:
+        return "rocm" if (
+            os.environ.get("ROCM_HOME")
+            or os.environ.get("HIP_VISIBLE_DEVICES")
+            or os.environ.get("FORGEAI_IS_ROCM") == "1"
+        ) else "cuda"
 
     @property
     def supports_streaming(self) -> bool:
@@ -115,7 +127,7 @@ class VLLMBackend(BaseBackend):
             from vllm import LLM
         except ImportError as err:
             raise RuntimeError(
-                "vLLM is not installed. Install exact version with: pip install 'vllm==0.32.0'"
+                f"vLLM is not installed. Install exact version with: pip install 'vllm=={REQUIRED_VLLM_VERSION}'"
             ) from err
 
         kwargs = self.settings.to_vllm_kwargs()
@@ -131,8 +143,8 @@ class VLLMBackend(BaseBackend):
             from vllm.v1.engine.async_llm import AsyncLLM
         except ImportError as err:
             raise RuntimeError(
-                "Streaming requires vLLM 0.32.0 with AsyncLLM support. "
-                "Install exact version with: pip install 'vllm==0.32.0'"
+                f"Streaming requires vLLM {REQUIRED_VLLM_VERSION} with AsyncLLM support. "
+                f"Install exact version with: pip install 'vllm=={REQUIRED_VLLM_VERSION}'"
             ) from err
 
         engine_args_kwargs = self._build_async_engine_args_kwargs()
@@ -158,8 +170,12 @@ class VLLMBackend(BaseBackend):
             engine_args_kwargs["revision"] = kwargs["revision"]
         if "enforce_eager" in kwargs:
             engine_args_kwargs["enforce_eager"] = kwargs["enforce_eager"]
-
-
+        if "cpu_offload_gb" in kwargs:
+            engine_args_kwargs["cpu_offload_gb"] = kwargs["cpu_offload_gb"]
+        if "enable_prefix_caching" in kwargs:
+            engine_args_kwargs["enable_prefix_caching"] = kwargs["enable_prefix_caching"]
+        if "enable_chunked_prefill" in kwargs:
+            engine_args_kwargs["enable_chunked_prefill"] = kwargs["enable_chunked_prefill"]
         if "max_num_batched_tokens" in kwargs:
             engine_args_kwargs["max_num_batched_tokens"] = kwargs["max_num_batched_tokens"]
         if "max_model_len" in kwargs:
